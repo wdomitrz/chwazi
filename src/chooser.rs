@@ -23,8 +23,10 @@
 //!   timer, for the same reason.
 //! * When the timer runs out, one of the players present is chosen at random.
 //!   Choosing ends the draw: every other player leaves immediately.
-//! * Two seconds after the chosen finger lifts, the choice is cleared and a new
-//!   draw can start.
+//! * The chosen finger's screen lingers after the lift, and the choice is
+//!   cleared 1.5 seconds later -- the hold-plus-exit of the implementation
+//!   whose timing this app follows (800ms + 700ms), taken here as one delay.
+//!   See [`RESTART_DELAY`].
 
 use std::collections::BTreeMap;
 
@@ -123,29 +125,35 @@ pub const MAX_PULSE_SCALE: f64 = 0.065;
 
 /// How long a draw window lasts once two players are present.
 ///
-/// 2400ms, chosen rather than measured, and the user set it.
+/// 2000ms, from the implementation this app's timing follows
+/// (kraphtuos/chwazi's `SELECT_DELAY`). The user asked this app to take its
+/// timing from that implementation, and this window is where most of the wait
+/// lives -- down from 2400ms, so a pick arrives half a second sooner.
 ///
 /// The window covers the ring in the player's colour rather than sweeping an arc,
-/// so its progress is legible as a filling band. It is still nearly three times the
+/// so its progress is legible as a filling band. It is still four times the
 /// arrival, which is what makes the two read as two stages rather than one
 /// gesture of two lengths.
-pub const DRAWING_TIME_MS: f64 = 2400.0;
+pub const DRAWING_TIME_MS: f64 = 2000.0;
 
 /// How long one finger takes to load its own mark.
 ///
-/// 750ms, chosen rather than measured, and the user set it.
+/// 500ms, from the implementation this app's timing follows
+/// (kraphtuos/chwazi's `RING_BUILD`), which the user asked this app to take its
+/// timing from. The native recordings show 620ms, so this is a little quicker
+/// than the native app was -- deliberately: a quicker arrival is part of the
+/// snappier feel this retiming is after.
 ///
-/// The recordings show 620ms: the disc reaches full size in about 100ms and the
-/// sweep closes over the rest. This is a little longer than that, and deliberately
-/// so -- the sweep is two arcs meeting, which is legible as a gesture in a way one
-/// arc sweeping past is not, and it wants room to be read.
-pub const REGISTRATION_TIME_MS: f64 = 750.0;
+/// How the window splits between the disc's arrival and the arc's sweep is
+/// [`DISC_ARRIVAL_FRACTION`]'s business, not this constant's.
+pub const REGISTRATION_TIME_MS: f64 = 500.0;
 
 /// The share of the registration during which the disc reaches full size.
 ///
-/// The disc's radius is 20.7 CSS px at 25ms into the load, 29 at 75ms, 35.7 at
-/// 100ms, and then it sits within a pixel of 38.2 for the remaining 500ms while the
-/// arc sweeps. So 0.16 is about 100ms of the recorded 620ms load.
+/// The recorded arrival ran 620ms with the disc full-sized by 100ms -- about
+/// 0.16 of it. As a *share* the constant carries over unchanged to the retimed
+/// 500ms load: the disc still arrives in the first fifth, and the arc still
+/// sweeps for the rest, now 420ms of it.
 ///
 /// The split matters because the two halves are different events. A disc that
 /// inflates over the whole window reads as one slow growth and nothing else, which
@@ -190,26 +198,22 @@ pub const LOADING_ARC_GROWTH: f64 = 10.0;
 
 /// How long the winning colour takes to wipe down the screen.
 ///
-/// 300ms, chosen rather than measured, and the user asked for it.
+/// 600ms, from the implementation this app's timing follows
+/// (kraphtuos/chwazi's `ANIM_ONE`). The native recording showed 130ms and the
+/// previous value here was 300ms; 600ms is slow enough to watch the colour
+/// arrive and still well inside the hold before the app resets.
 ///
-/// What the recording shows is 130ms: the front is 2.4% down at 4.917s, 6.0% at
-/// 4.925s and has crossed by 5.050s. At that speed the winning colour is on the
-/// whole screen before the eye has finished moving to the winner's finger, and it
-/// reads as a flash rather than a reveal -- "the flood is too fast". 300ms is
-/// about 2.3x the measured value: slow enough to watch arrive, and still well
-/// inside the two seconds before the app resets, so it never feels like a wait.
-///
-/// The shape is measured and unchanged: a linear wipe from the top edge. Only the
-/// duration is a preference, and it is here rather than buried in the renderer
-/// because it is a number the user chose.
-pub const CHOSEN_PLAYER_ANIMATION_TIME_MS: f64 = 300.0;
+/// The shape is unchanged: a linear wipe from the top edge, closing in around
+/// the winner.
+pub const CHOSEN_PLAYER_ANIMATION_TIME_MS: f64 = 600.0;
 
 /// One full breath of a mark's pulse.
 ///
-/// 808ms, from an FFT of an isolated mark's outer radius sampled at 120fps over a
-/// full breath. The previous 1000ms was derived from pixel *area* peaks, which
-/// measure the square of the radius and so carry the same error twice.
-pub const SCALING_PERIOD_MS: f64 = 808.0;
+/// 1570.8ms, from the implementation this app's timing follows -- kraphtuos/chwazi
+/// bobs each ring at 4 rad/s, which is 2π/4 ≈ 1570.8ms per cycle. The native app
+/// measured 808ms; the slower, lazier breath is part of the feel the user asked
+/// this app to take.
+pub const SCALING_PERIOD_MS: f64 = 1570.8;
 
 /// Radius the winner's mark takes once the flood has finished.
 ///
@@ -218,8 +222,21 @@ pub const SCALING_PERIOD_MS: f64 = 808.0;
 /// a recording where it sits at 103.8 to 104.3.
 pub const WINNER_RADIUS: f64 = 104.0;
 
-/// How long the chosen finger must be off the glass before the app resets.
-pub const RESTART_DELAY: f64 = 2000.0;
+/// How long the app holds the flooded screen after the winner lifts, and how
+/// much longer the colour takes to clear.
+///
+/// Both from the implementation this app's timing follows: kraphtuos/chwazi's
+/// `HOLD_TIME` (0.8s) and `EXIT_ONE` (0.7s). There the hold *is* the release --
+/// the winner's colour recedes over `EXIT_ONE` -- and this app draws the same
+/// two beats: the flooded screen rests while the winner's finger is up, then
+/// the choice clears and the glass is ready again 1.5 seconds after the lift,
+/// against the 2.0 this app had before.
+///
+/// [`RESTART_DELAY`] is the whole of it, and remains timed from the winner
+/// lifting, not from the draw: the winner's circle stays on screen after every
+/// other finger has left, because it is the hole in the colour, and the app is
+/// only reusable once it has gone.
+pub const RESTART_DELAY: f64 = 1500.0;
 
 /// The two arcs a loading sweep is drawn as, at `progress`.
 ///
@@ -565,8 +582,8 @@ impl Chooser {
             // The winner is leaving. Everyone else was already cleared at the
             // draw, and this finger stays put as a marker so the filled screen
             // can be seen to belong to somebody -- it is the hole in the fill.
-            // The choice itself is cleared two seconds from now, which is when
-            // a new draw may begin.
+            // The choice itself is cleared 1.5 seconds from now (see
+            // `RESTART_DELAY`), which is when a new draw may begin.
             self.chosen_lifted_at = Some(now);
             return;
         }
@@ -890,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reset_comes_exactly_two_seconds_after_the_winner_lifts() {
+    fn the_reset_comes_after_the_restart_delay_from_the_winner_lift() {
         let mut chooser = drawing();
         let winner = chooser.draw(after_window(), 0, 0.0).expect("a winner");
 
@@ -1027,7 +1044,7 @@ mod tests {
 
     #[test]
     fn the_pulse_breathes_symmetrically_around_its_rest_size() {
-        // 7000ms is not a multiple of the measured 808ms period, so this only
+        // 7000ms is not a multiple of the 1570.8ms period, so this only
         // passes if equal *elapsed* times give equal phases.
         const ELAPSED: f64 = 7_000.0;
         let start = 0.0;
@@ -1353,8 +1370,8 @@ mod tests {
             "and the floor lands on the measured {measured_lo}: {floor}"
         );
         assert!(
-            (SCALING_PERIOD_MS - 808.0).abs() < 1.0,
-            "the breath is 808ms, measured"
+            (SCALING_PERIOD_MS - 1570.8).abs() < 0.1,
+            "the breath is 1570.8ms -- 2π/4, from kraphtuos/chwazi's 4 rad/s bob"
         );
     }
 
@@ -1616,11 +1633,11 @@ mod tests {
     }
 
     #[test]
-    fn the_two_loadings_take_the_times_the_user_set() {
-        // Both durations are the user's choice. Asserted here so a change to either
-        // is deliberate.
-        assert!((REGISTRATION_TIME_MS - 750.0).abs() < 1e-9);
-        assert!((DRAWING_TIME_MS - 2400.0).abs() < 1e-9);
+    fn the_two_loadings_take_the_times_the_timing_was_taken_from() {
+        // Both durations come from kraphtuos/chwazi's timing, which the user asked
+        // this app to follow. Asserted here so a change to either is deliberate.
+        assert!((REGISTRATION_TIME_MS - 500.0).abs() < 1e-9);
+        assert!((DRAWING_TIME_MS - 2000.0).abs() < 1e-9);
         // And the choice is still worth waiting for: several times the arrival, so
         // the two read as two stages rather than one gesture of two lengths.
         const {
@@ -1680,7 +1697,7 @@ mod tests {
         );
         assert!(
             chooser.tick(ready + DRAWING_TIME_MS + 1.0 + RESTART_DELAY),
-            "and the app resets two seconds after the winner lifts"
+            "and the app resets RESTART_DELAY after the winner lifts"
         );
     }
 

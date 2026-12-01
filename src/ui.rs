@@ -204,7 +204,7 @@ fn schedule(frame: &Rc<Frame>) {
 /// *time passing* rather than something a finger did, and this loop already
 /// runs on a clock:
 ///
-/// * the reset, due two seconds after the winner lifts;
+/// * the reset, due `RESTART_DELAY` (1.5s) after the winner lifts;
 /// * the draw itself, due `DRAWING_TIME_MS` after the last change to who is on
 ///   the glass. Running it here rather than in a `setTimeout` means the winner
 ///   and the frame that shows the winner are the same instant, and a frame that
