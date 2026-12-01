@@ -2,7 +2,9 @@
 
 Chwazi Finger Chooser: a multi-touch finger chooser for a phone passed around a
 table. Every finger on the glass becomes a coloured circle; after 2500ms of
-stillness one of them is chosen at random and its colour takes the screen. All
+stillness one of them is chosen at random and its colour takes the screen (the
+wait is kraphtuos/chwazi's 500ms arrival plus 2000ms countdown; see the timing
+table below). All
 application logic, state and rendering are Rust. `cargo build` generates the
 **static PWA** into `./dist` — a front-end-only site any file host can serve,
 with no server and no runtime dependency on a binary. Nothing is stored, nothing
@@ -81,28 +83,35 @@ Everything the shell references is relative (`./app.js`,
 `new URL('./', self.location.href)`, `start_url: "./"`), so one build works from
 any subdirectory.
 
-## Timings and sizes, measured
+## Timings and sizes
 
-These are **measured off screen recordings of the native app**, not chosen. Where
-each number came from is recorded, because a number nobody can re-derive is a
-number nobody can correct.
+The **sizes** are measured off screen recordings of the native app, and where each
+number came from is recorded, because a number nobody can re-derive is a number
+nobody can correct. The **timings** were retimed in December 2026: the user asked
+for the timing of [kraphtuos/chwazi](https://github.com/kraphtuos/chwazi) — a
+faster, snappier feel than the native app — but for nothing else from it, so the
+geometry, colours and drawing here are untouched and every duration below names
+the constant it was taken from.
 
-| | value | measured from |
+| | value | where it came from |
 |---|---|---|
-| `SCALING_PERIOD_MS` | 1000 | pixel area peaks at 1.07s, 2.03s, 3.03s, 4.03s → 0.99s apart |
-| `MAX_PULSE_SCALE` | 0.07 | area varies 1.33:1; area ∝ r², so the radius swings 1.15:1 |
+| `REGISTRATION_TIME_MS` | 500 | kraphtuos `RING_BUILD` (was 750; native measured 620) |
+| `DRAWING_TIME_MS` | 2000 | kraphtuos `SELECT_DELAY` (was 2400; the original web app's 2500) |
+| `CHOSEN_PLAYER_ANIMATION_TIME_MS` | 600 | kraphtuos `ANIM_ONE` (was 300; native measured 130) |
+| `RESTART_DELAY` | 1500 | kraphtuos `HOLD_TIME` 0.8s + `EXIT_ONE` 0.7s (was 2000) |
+| `SCALING_PERIOD_MS` | 1570.8 | kraphtuos bobs at 4 rad/s → 2π/4 ≈ 1570.8ms (native measured 808) |
+| `MAX_PULSE_SCALE` | 0.065 | pulse extremes 53.3 and 60.7 CSS px on an indicator-off recording |
 | whole mark | 80 CSS px across | a player circle is 241 native px on a 1080px/3x screen |
-| `MARK_RADIUS` | 40 | that circle's outer edge, measured on every clean frame |
-| `DOT_RADIUS` | 6.5 | the pale dot at its centre, measured the same way |
-| `DOT_COLOUR` | rgb(251,242,186) | sampled from the dot itself |
+| `MARK_RADIUS` | 57 | the ring band's outer edge, measured on indicator-off frames |
+| `DOT_COLOUR` | rgb(252,202,150) | sampled from the mark's centre |
 | `COLOUR_LIGHTNESS` | 49% | median over 1184 saturated pixels; the web app's 40% |
-| `ARC_WIDTH` | 12 | the original's, unchanged |
-| `CHOSEN_PLAYER_ANIMATION_TIME_MS` | 180 | the fill is complete 5 frames into 6 at 60fps |
-| `FILL_FRACTION` | 0.5 | same: 5%, 51%, 83%, done — done by the halfway point |
-| `DRAWING_TIME_MS` | 2500 | the original's, kept |
-| `RESTART_DELAY` | 2000 | the original's, kept |
 
-The two that changed most are the pulse and the reveal, and both changed for the
+The wait a player feels is `REGISTRATION_TIME_MS + DRAWING_TIME_MS` — 2500ms from
+the last change to who is on the glass, exactly kraphtuos's `RING_BUILD +
+SELECT_DELAY` — and the glass is ready again `RESTART_DELAY` (1.5s) after the
+winner lifts, against kraphtuos's 1.5s of hold plus exit.
+
+The sizes above changed most from the 2013 original, and both changed for the
 same reason: the original's values are a third to a quarter again as slow as the
 app people actually use.
 
@@ -206,12 +215,12 @@ cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
 cargo test --locked
 ```
 
-- `src/chooser.rs` has 28 unit tests over the pointer state machine: add, move,
+- `src/chooser.rs` has 47 unit tests over the pointer state machine: add, move,
   lift, cancel, the two-player minimum, every draw-timer restart rule, winner
-  selection and its anchoring, the 2000ms reset and its boundary, the pulse, the
+  selection and its anchoring, the `RESTART_DELAY` reset and its boundary, the pulse, the
   winner-radius geometry and the colour formula. `tests/shell.rs` asserts the
   file mentions no DOM crate at all.
-- `tests/shell.rs` (12 tests) asserts the invariants of the committed shell: the
+- `tests/shell.rs` (29 tests) asserts the invariants of the committed shell: the
   page loads the generated bindings rather than a hand-written wasm ABI, exactly
   one `<script>`, no absolute URLs, the original's viewport and
   `touch-action: none` survive, exactly one `__VERSION__`, no `skipWaiting`,
@@ -258,9 +267,10 @@ test:
   is 58, which the pulse swings to 65.25, and the fill stops at 74.25 — leaving
   exactly the author's `CHOSEN_SEPARATION` of 8 at the tightest point of the
   breath. The author's arithmetic was right.
-- **The reset is 2000ms after the winner lifts**, not after the draw. The winner's
-  circle stays on screen after every other finger has left, because it is the
-  hole in the colour, and the app is only reusable once it has gone.
+- **The reset is `RESTART_DELAY` (1.5s) after the winner lifts**, not after the
+  draw. The winner's circle stays on screen after every other finger has left,
+  because it is the hole in the colour, and the app is only reusable once it has
+  gone.
 
 One deliberate difference: the animation-frame loop is **one** `Closure` for the
 life of the page. A `requestAnimationFrame` callback that forgets a fresh
@@ -275,10 +285,10 @@ life of the page. A `requestAnimationFrame` callback that forgets a fresh
   CSS pixel and the picture is the picture the author shipped. On a
   high-density screen it is drawn softer than the browser could.
 - `prefers-reduced-motion` is not honoured. This is a decision about *whether*
-  the pulse runs, not about its speed — it runs at the original's 1500ms period
-  either way. The pulse is the app, not decoration: it is how a player tells
-  their own finger apart from everyone else's. The original ignored the setting
-  too, and a chooser whose circles do not breathe is a different app.
+  the pulse runs, not about its speed — it runs at the kraphtuos 4 rad/s bob's
+  1570.8ms period either way. The pulse is the app, not decoration: it is how a
+  player tells their own finger apart from everyone else's. The original ignored
+  the setting too, and a chooser whose circles do not breathe is a different app.
 - A pointer event is handled before the frame that draws it, and the only work
   in that handler is the state change itself. The screen-reader announcement is
   written from the render loop rather than from the handler, so nothing but the
