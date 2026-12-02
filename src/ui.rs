@@ -264,10 +264,7 @@ fn render(
                 // The number of players is read before the draw, because the
                 // draw removes all but the winner.
                 let of = app.chooser.len();
-                if let Some(winner) = app
-                    .chooser
-                    .draw(timestamp, random_index(of), random_angle())
-                {
+                if let Some(winner) = app.chooser.draw(timestamp, random_index(of)) {
                     announced = Some((winner, of));
                 }
             }
@@ -328,11 +325,6 @@ fn paint(
     let pulse = chooser::pulse_scale(timestamp, start_time, 0.0);
 
     if let Some(winner) = app.chosen() {
-        // The winner's mark grows by WINNER_GROW along with its colour, and
-        // dissolves with the recede on the way out -- one motion with the
-        // flood leaving.
-        let growth = app.winner_growth(timestamp).unwrap_or(0.0);
-        let winner_scale = pulse * (1.0 + chooser::WINNER_GROW * growth);
         // The losers are drawn *under* the flood, fading out as it covers
         // them -- that is the swallow, and it is why they are still in the
         // map at all. Without this pass the fade would exist for nobody.
@@ -356,8 +348,8 @@ fn paint(
                     loading: None,
                     draw: None,
                     app_is_chosen: false,
-                    app_draw_origin: app.draw_origin(),
                     alpha,
+                    wedge: chooser::wedge_angle(timestamp, start_time, player.id),
                 },
             );
         }
@@ -379,19 +371,20 @@ fn paint(
                 Err(error) => show_failure(&describe(&error)),
             }
         }
-        // The winner alone above the flood, growing with it, and never a
+        // The winner alone above the flood, at its own pulse and never a
         // loading arc: the draw is over, and an arc sweeping its ring would
-        // read as a second, still-running draw.
+        // read as a second, still-running draw. The mark holds the size the
+        // user chose for it; the flood is the reveal, not a scale change.
         draw_player(
             context,
             Mark {
                 player: winner,
-                pulse: winner_scale,
+                pulse,
                 loading: None,
                 draw: None,
                 app_is_chosen: true,
-                app_draw_origin: app.draw_origin(),
                 alpha: 1.0,
+                wedge: 0.0,
             },
         );
         return;
@@ -426,8 +419,8 @@ fn paint(
                 loading,
                 draw: progress,
                 app_is_chosen: false,
-                app_draw_origin: app.draw_origin(),
                 alpha: alpha.unwrap_or(1.0),
+                wedge: chooser::wedge_angle(timestamp, start_time, player.id),
             },
         );
     }
@@ -454,14 +447,13 @@ struct Mark<'a> {
     /// before a draw opens and after one ends and cannot tell those two apart
     /// on its own.
     app_is_chosen: bool,
-    /// Where the draw's own sweep starts, random per draw. A per-player value
-    /// would be wrong here: the window is one event, so every mark filling in
-    /// from its own start at the same moment would look like four unrelated
-    /// progress bars rather than one draw counting down.
-    app_draw_origin: f64,
     /// Overall opacity, 1 to 0: 1 for every mark still down, falling as the
     /// flood covers a loser being swallowed. Applied once, to the whole mark.
     alpha: f64,
+    /// Where this mark's countdown wedge starts, in radians -- the shared spin
+    /// offset by the pointer id. Computed per frame in `paint`, since the spin
+    /// runs on the frame clock.
+    wedge: f64,
 }
 
 /// One player: a coloured disc, a black gap and a pale ring, and the ring's two
@@ -478,8 +470,8 @@ fn draw_player(context: &web_sys::CanvasRenderingContext2d, mark: Mark) {
         loading,
         draw,
         app_is_chosen,
-        app_draw_origin,
         alpha,
+        wedge,
     } = mark;
     let colour = player.color_of();
     // The whole mark breathes in the pulse and fades as one: the disc and the
@@ -492,7 +484,6 @@ fn draw_player(context: &web_sys::CanvasRenderingContext2d, mark: Mark) {
     // from the same place. The sweep closes from both sides of it, finishing
     // opposite.
     let load_origin = player.load_origin;
-    let draw_origin = app_draw_origin;
 
     // The disc, and the disc alone, is what a finger puts on the glass: there is no
     // ring until the ring has loaded. A mark that arrives already wearing its
@@ -514,81 +505,82 @@ fn draw_player(context: &web_sys::CanvasRenderingContext2d, mark: Mark) {
     context.set_fill_style_str(&colour);
     context.fill();
 
-    // The ring is the loading: drawn only as far round as the load has got, in the
-    // player's own colour, from that mark's own origin. Three things follow from the
-    // ring *being* the progress rather than a track with an arc over it:
+    // The halo is the loading, and it is a *track with a wedge on it* -- the
+    // reference's own mechanism, on this app's own band geometry:
     //
-    // * there is no second ring: a mark is a disc and, while it loads, part of a
-    //   ring;
-    // * the ring cannot "flip back", because the ring is what arrives -- there is no
-    //   pale overlay waiting to be revealed when the load ends;
-    // * the selection loading is the same shape finishing its sweep, because it is
-    //   the same ring.
+    // * the **track** is the ring band in a light tint of the player's colour,
+    //   drawn as far round as the finger's own registration has got, building
+    //   both ways from that mark's own random point;
+    // * the **wedge** is the same band in the player's full colour, growing
+    //   from a *spinning* per-finger angle as the draw window runs.
     //
-    // Stroked at the band's own centreline, which is the only radius at which the
-    // band lands on the band.
+    // Two loadings, one ring, no second band: the arrival is the track
+    // unfurling, the countdown is the wedge eating it, and the winner's ring
+    // keeps the wedge's colour once it has eaten the whole track.
+    //
+    // Stroked at the band's own centreline, which is the only radius at which
+    // the band lands on the band.
     let ring_radius = chooser::RING_STROKE_RADIUS * scale;
 
-    // Stroke an arc of the ring's band. The finished ring and the loading sweep are
-    // the same call with different angles and different colours, which is what makes
-    // the loading a colour settling rather than a shape appearing and being taken
-    // away.
-    let draw_ring = |from: f64, to: f64, style: &str| {
+    let stroke = |from: f64, to: f64, style: &str, round_caps: bool| {
         context.begin_path();
         if context
             .arc(player.x, player.y, ring_radius, from, to)
             .is_ok()
         {
             context.set_line_width(chooser::ARC_WIDTH * scale);
+            context.set_line_cap(if round_caps { "round" } else { "butt" });
             context.set_stroke_style_str(style);
             context.stroke();
         }
     };
-    let ring = player.ring_color();
-    let loaded = player.loading_color();
+    // `ring_color` is the settled winner's ring -- the wedge's own colour --
+    // which is exactly `colour` now; the halo track is the lightened tint.
+    let halo = player.halo_color();
 
-    if let Some(t) = loading {
-        // The first loading: the ring arrives in a tint slightly brighter than it
-        // will rest at, sweeping from this mark's own origin round to closed. The
-        // band is the ring's own, so the only thing that changes when the load ends
-        // is that tint settling -- in the same place, so nothing can appear to vanish.
-        for (from, to) in chooser::sweep_arcs(load_origin, t) {
-            draw_ring(from, to, &loaded);
-        }
-        context.set_global_alpha(1.0);
-        return;
-    }
+    // The track: how far round the finger's own arrival has got, from that
+    // mark's own random point, both ways at once. Round caps while it is
+    // partial -- a butt cap on a growing arc reads as clipped, not growing.
+    let track = loading.unwrap_or(1.0);
+    let (from, to) = if track < 1.0 {
+        let half = track * std::f64::consts::PI;
+        (load_origin - half, load_origin + half)
+    } else {
+        (0.0, TWO_PI)
+    };
+    stroke(from, to, &halo, track < 1.0);
 
+    // The wedge: only while the draw window runs. It grows over the track from
+    // a per-finger angle that spins, so a table of fingers all see their own
+    // wedge sweep round rather than four needles moving in lockstep. Round
+    // caps here too; the settled ring below restores butt caps.
     if let Some(t) = draw {
-        // The second loading: it *covers* the ring the first one loaded, rather
-        // than making the loaded ring disappear and loading again from nothing. So
-        // the resting ring is drawn underneath at full darkness and this fills the
-        // band in from the origin round to `t` at full strength: the difference
-        // between the two is a colour, not a length.
-        draw_ring(0.0, TWO_PI, &ring);
-        for (from, to) in chooser::sweep_arcs(draw_origin, t) {
-            draw_ring(from, to, &colour);
+        if t > 0.0015 {
+            let start = wedge;
+            context.begin_path();
+            if context
+                .arc(player.x, player.y, ring_radius, start, start + t * TWO_PI)
+                .is_ok()
+            {
+                context.set_line_width(chooser::ARC_WIDTH * scale);
+                context.set_line_cap("round");
+                context.set_stroke_style_str(&colour);
+                context.stroke();
+            }
         }
         context.set_global_alpha(1.0);
         return;
     }
 
-    // Loaded, and no draw running.
-    //
-    // The winner's ring keeps the colour the draw covered it in. `draw` is `None`
-    // both *before* a draw opens and *after* it ends, so this branch serves two very
-    // different moments, and they must not look the same: a player waiting for the
-    // draw is still loading their ring, and a player who has won has a ring that
-    // filled up with their colour and stays that way.
+    // No draw running. A player who has won keeps the wedge's full colour --
+    // `draw` is `None` both before a draw opens and after it ends, and the
+    // `app_is_chosen` flag is what tells those two apart: a waiting player's
+    // ring is the track, a winner's ring is the colour that ate it.
     if app_is_chosen {
-        draw_ring(0.0, TWO_PI, &colour);
-        context.set_global_alpha(1.0);
-        return;
+        stroke(0.0, TWO_PI, &colour, false);
+    } else {
+        stroke(0.0, TWO_PI, &halo, false);
     }
-
-    draw_ring(0.0, TWO_PI, &ring);
-    // Give the alpha back: the context is shared by every mark on the screen,
-    // and the next one is whole unless it says otherwise.
     context.set_global_alpha(1.0);
 }
 

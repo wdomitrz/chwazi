@@ -102,7 +102,8 @@ the constant it was taken from.
 | `SHRINK_TIME_MS` | 380 | kraphtuos `SHRINK_TIME`, a lifted mark shrinking away |
 | `RECEDE_MS` | 700 | kraphtuos `EXIT_ONE`, the flood receding after the hold |
 | `CANCEL_MS` | 320 | kraphtuos `EXIT_FAST`, a touch whooshing the flood away |
-| `WINNER_GROW` | 0.25 | kraphtuos `WIN_GROW`, the winning mark growing with its flood |
+| `SPIN_SPEED_RAD_PER_S` | 4.5 | kraphtuos `SPIN_SPEED`, the countdown wedge's spinning start |
+| halo track tint | colour +55% lightness | kraphtuos `lerp_col(col, white, 0.55)` |
 | `SCALING_PERIOD_MS` | 1570.8 | kraphtuos bobs at 4 rad/s → 2π/4 ≈ 1570.8ms (native measured 808) |
 | pulse desync | id × 2.3 rad | kraphtuos's per-ring bob seed, `(seed * 2.3) mod 2π` |
 | `MAX_PULSE_SCALE` | 0.065 | pulse extremes 53.3 and 60.7 CSS px on an indicator-off recording |
@@ -132,10 +133,10 @@ and colour of the marks are still this app's own.
   under the winner's colour along the flood's own progress (gone by the
   halfway point of the wipe) and their fingers — still on the glass — re-emerge
   as the colour later leaves.
-- **The reveal eases and the winner grows.** The hole closes on `1-(1-r)²`
-  (kraphtuos's shape — most of the colour arrives early instead of stalling
-  while the hole is huge) and the winner's mark scales up by `WINNER_GROW` as
-  its colour lands.
+- **The reveal eases.** The hole closes on `1-(1-r)²` (kraphtuos's shape —
+  most of the colour arrives early instead of stalling while the hole is
+  huge). The winner's mark keeps its own size: the user asked for that growth
+  taken back out, so the flood is the reveal and the mark is not rescaled.
 - **The flood recedes after the hold.** `RESTART_DELAY` is 800ms of hold plus
   700ms of recede (`HOLD_SHARE` divides them); the hole re-opens on the same
   smoothstep, the winner dissolves along with it, and the reset clears an
@@ -147,6 +148,27 @@ and colour of the marks are still this app's own.
   arithmetic is *not* viewport-free), spends the result, and keeps every finger
   still on the glass as the players of the fresh round. The cancelling touch
   itself is not a player.
+
+## The halo, December 2026
+
+The two loadings are now the reference's own halo mechanism, on this app's band
+geometry — the user asked to "handle it the same way":
+
+- The **track**: a light tint of the player's colour (its lightness raised 55%
+  of the way to white, the reference's `lerp_col(col, white, 0.55)`), unfurling
+  both ways from the mark's own random `load_origin` as the finger arrives.
+  Round caps while partial. This replaces both the old "ring is the loading"
+  sweep and the darker resting ring.
+- The **wedge**: the player's full colour growing over the track as the draw
+  window runs, from a per-finger angle that spins —
+  `wedge_angle(t) = (SPIN_SPEED_RAD_PER_S · elapsed + id × 2.3) mod 2π`. The
+  modulo is load-bearing: iOS reports ids near 1.7e9, and an arc whose start
+  angle is astronomically large is one Safari silently refuses to draw.
+- A **winner's ring keeps the wedge's colour**; a player still waiting shows
+  the track. The old `RING_DARKEN` darker-ring-at-rest is gone — the mark's
+  disc and ring are one colour once loaded, and `ring_color` with it.
+- The per-draw `draw_origin` is gone with the old per-draw sweep: the halo is
+  per finger. `draw` takes no angle, and `Chooser::draw_origin` is gone.
 
 Each mark's pulse is desynced by its pointer id —
 `pulse_phase_for` spreads ids around the cycle with the reference's ×2.3 rad —

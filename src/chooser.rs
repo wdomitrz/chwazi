@@ -88,18 +88,6 @@ pub const RING_STROKE_RADIUS: f64 = f64::midpoint(MARK_RADIUS, RING_INNER_RADIUS
 /// ring rather than a line drawn near it.
 pub const ARC_WIDTH: f64 = MARK_RADIUS - RING_INNER_RADIUS;
 
-/// The ring's colour, as a fraction of the disc's own colour: **0.77, darker**.
-///
-/// Measured on a neutral grey mark, where no hue can confuse the reading: the disc
-/// is rgb(229, 229, 229) and the ring rgb(177, 177, 177) on all three channels --
-/// 0.773, with no per-channel difference at all, so it is a pure lightness change
-/// and not a desaturation. The saturated marks agree: an orange disc of
-/// rgb(250, 224, 88) has a ring of rgb(234, 200, 1), the same ratio per channel.
-///
-/// Expressed as a ratio of the disc's own channels rather than a fixed rgb, so a
-/// player whose id lands on a different hue gets a ring that belongs to it.
-pub const RING_DARKEN: f64 = 0.77;
-
 /// Lightness of a player's colour, as a percentage.
 ///
 /// The original web formula is `hsl(h, 100%, 40%)`. Sampled across 1184 saturated
@@ -177,25 +165,6 @@ pub const DISC_ARRIVAL_FRACTION: f64 = 0.16;
 /// so it cannot drift out of agreement with the ring it is supposed to trace.
 pub const LOADING_ARC_SCALE: f64 = RING_STROKE_RADIUS / DISC_RADIUS;
 
-/// How far outside the ring the loading sweep is drawn, in CSS px.
-///
-/// The sweep is drawn on its own band, *outside* the ring's, and this is why.
-///
-/// The obvious implementation paints the pale arc over the ring's own band, which
-/// means the ring's colour is the arc's colour for as long as the arc is there and
-/// snaps back to its resting tint the instant the load ends. That is the "the
-/// colour should stay loaded, not flip back": the ring is recoloured for the load
-/// and released afterwards, and the release is visible as a flash.
-///
-/// Measured on the native app, the ring's band is one single colour throughout --
-/// rgb(35, 113, 132) at the fixed 135-degree origin and everywhere else, at every
-/// sampled instant of the load and long after it. The sweep is a lighter tint, and
-/// it is a separate ring outside this one.
-///
-/// 10 CSS px puts it clear of the ring's outer edge (57.0) with a 5px black gap
-/// between them, which is the same visual separation the mark's own gap uses.
-pub const LOADING_ARC_GROWTH: f64 = 10.0;
-
 /// How long the winning colour takes to wipe down the screen.
 ///
 /// 600ms, from the implementation this app's timing follows
@@ -261,22 +230,22 @@ pub const HOLD_SHARE: f64 = 800.0 / 1500.0;
 /// jumps.
 pub const CANCEL_MS: f64 = 320.0;
 
+/// How fast the countdown wedge's start angle spins, in radians per second.
+///
+/// 4.5 rad/s, from the implementation whose halo this app now draws
+/// (kraphtuos/chwazi's `SPIN_SPEED`). A wedge that merely grows reads as a
+/// progress meter bolted to the mark; one whose origin turns as it fills reads
+/// as the mark itself winding up. The spin is shared -- every mark's wedge
+/// starts from the shared angle offset by its own pointer id -- so the marks
+/// wind in step while never pointing the same way.
+pub const SPIN_SPEED_RAD_PER_S: f64 = 4.5;
+
 /// Radius the winner's mark takes once the flood has finished.
 ///
 /// 104 CSS px, measured as the outer edge of the black annulus that separates the
 /// winner's mark from the flooded colour, sampled every 0.2s from 6.0s to 7.8s in
 /// a recording where it sits at 103.8 to 104.3.
 pub const WINNER_RADIUS: f64 = 104.0;
-
-/// How far the winner's ring grows while its colour floods the screen.
-///
-/// The reference's `WIN_GROW`: the winning mark ends at 1.25× its base radius,
-/// growing along with the flood so the reveal reads as the colour *arriving at*
-/// the winner rather than merely covering them. Here the growth is driven by
-/// the flood's reveal progress and the ring scales up to
-/// [`MARK_RADIUS`] × (1 + this) -- a fraction, not an absolute, so it follows
-/// the mark's measured geometry rather than replacing it.
-pub const WINNER_GROW: f64 = 0.25;
 
 /// How long the app holds the flooded screen after the winner lifts, and how
 /// much longer the colour takes to clear.
@@ -294,28 +263,6 @@ pub const WINNER_GROW: f64 = 0.25;
 /// once it has gone. A touch anywhere on the glass during it cancels the wait
 /// outright (see `cancel_flood`).
 pub const RESTART_DELAY: f64 = 1500.0;
-
-/// The two arcs a loading sweep is drawn as, at `progress`.
-///
-/// A loading starts at a random point on the ring and closes from **both**
-/// sides, finishing at the point opposite where it started.
-///
-/// So at progress `t` each side has swept `t/2` of the circle, and the two meet
-/// exactly at the antipode when `t` is 1: two half-circles, adjacent, with no
-/// gap and no overlap. A single sweep from a fixed origin instead reads as a
-/// dial, which is a thing with a position rather than a thing that is arriving.
-///
-/// Returned as a `(from, to)` pair per side, so the caller can stroke two arcs.
-/// Angles are radians in canvas convention: 0 is 3 o'clock and they increase
-/// clockwise, which is the convention every `arc` call here already uses.
-///
-/// What the eye follows is the gap between the two closing, rather than a line
-/// lengthening.
-#[must_use]
-pub fn sweep_arcs(origin: f64, progress: f64) -> [(f64, f64); 2] {
-    let half = progress.clamp(0.0, 1.0) * std::f64::consts::PI;
-    [(origin, origin + half), (origin - half, origin)]
-}
 
 /// One finger on the glass.
 #[derive(Debug, Clone, PartialEq)]
@@ -409,43 +356,22 @@ impl Player {
         (progress < 1.0).then_some(progress.clamp(0.0, 1.0))
     }
 
-    /// The ring colour for this player: its own colour, darkened.
+    /// The colour of the halo track this player's ring loads in.
     ///
-    /// The native app's ring is a *darker* tint of the disc, not a lighter one and
-    /// not a fixed white. Scaling the lightness keeps that relationship for every
-    /// hue rather than hard-coding the one colour that was measured. See
-    /// [`RING_DARKEN`].
+    /// The reference's own mix: its colour lerped 55% of the way to white. The
+    /// track is what a finger's ring *starts* as -- it unfurls both ways from
+    /// the mark's own origin as the finger arrives -- and the countdown wedge
+    /// then eats it in the player's full colour. A single fixed pale colour is
+    /// orange against every hue that is not orange, so the halo belongs to the
+    /// player, exactly as the sweep before it did.
     #[must_use]
-    pub fn ring_color(&self) -> String {
+    pub fn halo_color(&self) -> String {
         let hue = (f64::from(self.id) * 223.0 + 263.0).rem_euclid(360.0);
+        // The reference's `lerp_col(col, white, 0.55)`, in HSL lightness:
+        // 49% + 55% of the way to 100% = 77.05%.
         format!(
             "hsl({hue:.0}, 100%, {:.1}%)",
-            COLOUR_LIGHTNESS * RING_DARKEN
-        )
-    }
-
-    /// The colour this player's ring is *slightly brighter* than at rest.
-    ///
-    /// The first loading draws the ring in this colour, on the ring's own band, and
-    /// the ring settles to [`Self::ring_color`] when the load ends. Same band, same
-    /// place, so the arrival is a colour settling rather than a shape appearing and
-    /// then being taken away.
-    ///
-    /// It has to follow the player's hue. A single fixed pale colour is orange
-    /// against every hue that is not orange, so the sweep appeared to belong to the
-    /// whichever player happened to be orange rather than to the finger that had
-    /// just landed -- which is exactly backwards for a loading indicator.
-    ///
-    /// "Slightly brighter" is relative to the resting ring rather than to white:
-    /// lifted to 0.65 of the way from the disc to full brightness, which is a
-    /// visible step at these radii without reading as a different colour entirely.
-    #[must_use]
-    pub fn loading_color(&self) -> String {
-        let hue = (f64::from(self.id) * 223.0 + 263.0).rem_euclid(360.0);
-        let resting = COLOUR_LIGHTNESS * RING_DARKEN;
-        format!(
-            "hsl({hue:.0}, 100%, {:.1}%)",
-            resting + (COLOUR_LIGHTNESS - resting) * 0.33
+            COLOUR_LIGHTNESS + (100.0 - COLOUR_LIGHTNESS) * 0.55
         )
     }
     /// The colour of pointer `id`.
@@ -530,6 +456,20 @@ pub fn pulse_scale(timestamp: f64, start_time: f64, offset: f64) -> f64 {
     1.0 + MAX_PULSE_SCALE * (phase * 2.0 * std::f64::consts::PI + offset).sin()
 }
 
+/// The countdown wedge's start angle at `timestamp`, in radians, 0..2π.
+///
+/// The shared spin from the first frame, offset by the mark's pointer id the
+/// same way its pulse is -- the reference's `(spin + id*2.3) mod 2π`, with the
+/// spin driven by elapsed time from `start_time` rather than the page's uptime
+/// so a long session cannot drift. Reduced modulo a full turn before use: iOS
+/// reports enormous pointer ids, and an astronomically large angle is one
+/// Safari's canvas silently refuses to draw.
+#[must_use]
+pub fn wedge_angle(timestamp: f64, start_time: f64, id: i32) -> f64 {
+    let spin = SPIN_SPEED_RAD_PER_S * (timestamp - start_time) / 1000.0;
+    (spin + f64::from(id) * 2.3).rem_euclid(2.0 * std::f64::consts::PI)
+}
+
 /// The easing a departing mark's shrink and the flood's recede run on.
 ///
 /// The same smoothstep the reference eases its exits with: fast in the
@@ -571,11 +511,6 @@ pub struct Chooser {
     draw_started_at: Option<f64>,
     /// When the chosen finger lifted, if it has.
     chosen_lifted_at: Option<f64>,
-    /// Where the draw's sweep starts, in radians around the ring.
-    ///
-    /// Random per draw, for the same reason each finger's is: a draw is a fresh
-    /// event and it should not look like the last one replayed.
-    draw_origin: f64,
     /// A touch on the flooded screen cancels the wait: the colour hands off to
     /// this overlay -- its start instant (back-dated so it continues the flood's
     /// own progress, never jumps), the winner's colour and position -- and the
@@ -642,15 +577,6 @@ impl Chooser {
     #[must_use]
     pub fn is_chosen(&self) -> bool {
         self.chosen.is_some()
-    }
-
-    /// Where the draw's sweep starts, in radians around the ring.
-    ///
-    /// Random per draw, supplied by the front end when the draw is made. Zero before
-    /// any draw, which is only ever read while a winner has been chosen.
-    #[must_use]
-    pub fn draw_origin(&self) -> f64 {
-        self.draw_origin
     }
 
     /// Tell the chooser the screen, in CSS pixels.
@@ -843,7 +769,7 @@ impl Chooser {
     /// covers them, and `tick` sweeps the leftovers away once the flood has
     /// settled.
     #[must_use]
-    pub fn draw(&mut self, now: f64, winner: usize, draw_origin: f64) -> Option<i32> {
+    pub fn draw(&mut self, now: f64, winner: usize) -> Option<i32> {
         // A draw needs two players and an unclaimed app, whatever the timer
         // thought it was doing. `len` counts fingers still down; marks whose
         // fingers lifted mid-window are already leaving and cannot win.
@@ -873,7 +799,6 @@ impl Chooser {
             }
         }
         self.chosen = Some(id);
-        self.draw_origin = draw_origin;
         // The window is over: this flag, not the winner, is what stops a
         // pointer event arriving in the same frame from starting another draw.
         self.draw_started_at = None;
@@ -923,28 +848,6 @@ impl Chooser {
     pub fn chosen_progress(&self, timestamp: f64) -> Option<f64> {
         let chosen_at = self.chosen()?.chosen_at?;
         Some(((timestamp - chosen_at) / CHOSEN_PLAYER_ANIMATION_TIME_MS).clamp(0.0, 1.0))
-    }
-
-    /// How far the winner's mark has grown along with the flood, 0 to 1.
-    ///
-    /// The same reveal progress the hole closes on, handed to the renderer so
-    /// the winning ring scales up by [`WINNER_GROW`] as its colour arrives --
-    /// and dissolves with the recede on the way out, since the recede runs on
-    /// the same curve in reverse.
-    #[must_use]
-    pub fn winner_growth(&self, timestamp: f64) -> Option<f64> {
-        let growth = self.chosen_progress(timestamp)?;
-        // On the way out the mark shrinks with the recede, from grown back to
-        // rest, so the dissolve reads as one motion with the colour leaving.
-        let Some(lifted) = self.chosen_lifted_at else {
-            return Some(growth);
-        };
-        if timestamp < lifted {
-            return Some(growth);
-        }
-        let recede =
-            ((timestamp - lifted - RESTART_DELAY * HOLD_SHARE) / RECEDE_MS).clamp(0.0, 1.0);
-        Some(growth * (1.0 - smoothstep(recede)))
     }
 
     /// Radius of the clear circle left around the winner, at `timestamp`.
@@ -1122,7 +1025,7 @@ mod tests {
     /// Two fingers down, mid-draw, with the winner already chosen by `draw`.
     fn won(winner: usize) -> Chooser {
         let mut chooser = drawing();
-        let _ = chooser.draw(0.0, winner, 0.0);
+        let _ = chooser.draw(0.0, winner);
         chooser
     }
 
@@ -1218,7 +1121,7 @@ mod tests {
         // Past when any draw could have fired, so this is a draw refused for want
         // of a second player rather than one that is merely late.
         let late = REGISTRATION_TIME_MS + DRAWING_TIME_MS + 1.0;
-        assert_eq!(chooser.draw(late, 0, 0.0), None, "and no winner");
+        assert_eq!(chooser.draw(late, 0), None, "and no winner");
     }
 
     #[test]
@@ -1284,7 +1187,7 @@ mod tests {
         for winner in 0..3 {
             let mut chooser = drawing();
             let chosen = chooser
-                .draw(after_window(), winner, 0.0)
+                .draw(after_window(), winner)
                 .expect("two players, so a winner");
 
             assert!([1, 2].contains(&chosen), "picked from the players");
@@ -1299,7 +1202,7 @@ mod tests {
         for index in 0..2 {
             let mut chooser = drawing();
             assert_eq!(
-                chooser.draw(after_window(), index, 0.0),
+                chooser.draw(after_window(), index),
                 Some(i32::try_from(index).unwrap() + 1)
             );
         }
@@ -1308,7 +1211,7 @@ mod tests {
     #[test]
     fn the_winner_is_anchored_to_the_instant_of_the_draw() {
         let mut chooser = drawing();
-        let _ = chooser.draw(after_window(), 0, 0.0);
+        let _ = chooser.draw(after_window(), 0);
 
         // A later frame must not restart the expansion.
         assert_eq!(chooser.chosen_progress(after_window()), Some(0.0));
@@ -1322,7 +1225,7 @@ mod tests {
     #[test]
     fn the_winner_survives_lifting_and_a_new_finger_lands_nowhere() {
         let mut chooser = drawing();
-        let winner = chooser.draw(after_window(), 0, 0.0).expect("a winner");
+        let winner = chooser.draw(after_window(), 0).expect("a winner");
 
         let lifted = after_window();
         chooser.pointer_up(winner, lifted);
@@ -1346,7 +1249,7 @@ mod tests {
     #[test]
     fn the_reset_comes_after_the_restart_delay_from_the_winner_lift() {
         let mut chooser = drawing();
-        let winner = chooser.draw(after_window(), 0, 0.0).expect("a winner");
+        let winner = chooser.draw(after_window(), 0).expect("a winner");
 
         chooser.pointer_up(winner, after_window());
         assert!(
@@ -1364,7 +1267,7 @@ mod tests {
     #[test]
     fn a_reset_chooser_can_draw_again() {
         let mut chooser = drawing();
-        let winner = chooser.draw(after_window(), 0, 0.0).expect("a winner");
+        let winner = chooser.draw(after_window(), 0).expect("a winner");
         chooser.pointer_up(winner, after_window());
         // Every timestamp here is an offset from the same origin, so shortening
         // either loading cannot leave the test asserting against a moment that no
@@ -1379,13 +1282,13 @@ mod tests {
         assert!(chooser.is_drawing(), "the app is reusable after a reset");
         assert!(chooser.chosen().is_none());
         let ready = chooser.ready_at().expect("a second window");
-        assert_eq!(chooser.draw(ready + DRAWING_TIME_MS, 1, 0.0), Some(5));
+        assert_eq!(chooser.draw(ready + DRAWING_TIME_MS, 1), Some(5));
     }
 
     #[test]
     fn a_winner_held_down_does_not_reset_the_app() {
         let mut chooser = drawing();
-        let winner = chooser.draw(after_window(), 0, 0.0).expect("a winner");
+        let winner = chooser.draw(after_window(), 0).expect("a winner");
 
         // Still holding the winner: there is no "lifted" moment, so no reset,
         // however long the page is left alone.
@@ -1399,9 +1302,9 @@ mod tests {
     #[test]
     fn a_draw_while_a_winner_is_showing_does_nothing() {
         let mut chooser = drawing();
-        let _ = chooser.draw(after_window(), 0, 0.0);
+        let _ = chooser.draw(after_window(), 0);
 
-        assert_eq!(chooser.draw(after_window(), 1, 0.0), None);
+        assert_eq!(chooser.draw(after_window(), 1), None);
         assert_eq!(chooser.len(), 1, "still one player");
         assert!(chooser.is_chosen(), "still chosen");
     }
@@ -1422,7 +1325,7 @@ mod tests {
         let mut chooser = Chooser::new();
         chooser.pointer_down(1, 0.0, 0.0, 0.0, 0.0);
 
-        assert_eq!(chooser.draw(after_window(), 0, 0.0), None);
+        assert_eq!(chooser.draw(after_window(), 0), None);
         assert!(!chooser.is_chosen());
     }
 
@@ -1431,11 +1334,7 @@ mod tests {
         // Indices come from a random draw, so a caller may pass anything; an
         // out-of-range index must still name a real player.
         let mut chooser = drawing();
-        assert_eq!(
-            chooser.draw(after_window(), 17, 0.0),
-            Some(2),
-            "17 % 2 == 1"
-        );
+        assert_eq!(chooser.draw(after_window(), 17), Some(2), "17 % 2 == 1");
     }
 
     #[test]
@@ -1642,43 +1541,9 @@ mod tests {
     }
 
     #[test]
-    fn the_winner_grows_with_the_flood_and_dissolves_with_the_recede() {
-        let mut chooser = drawing();
-        let winner_id = chooser.draw(0.0, 0, 0.0).expect("a winner");
-        let at = |c: &Chooser, t: f64| c.winner_growth(t).expect("growth");
-
-        // Grows with the reveal, from no growth to the full quarter.
-        assert_eq!(at(&chooser, 0.0), 0.0);
-        let mid = at(&chooser, CHOSEN_PLAYER_ANIMATION_TIME_MS / 2.0);
-        assert!(
-            (0.0..1.0).contains(&mid),
-            "half-revealed is part-grown: {mid}"
-        );
-        assert_eq!(at(&chooser, CHOSEN_PLAYER_ANIMATION_TIME_MS), 1.0);
-
-        // Lift starts the clock: the growth holds through the hold, then
-        // dissolves to zero over the recede.
-        chooser.pointer_up(winner_id, CHOSEN_PLAYER_ANIMATION_TIME_MS);
-        let lift = CHOSEN_PLAYER_ANIMATION_TIME_MS;
-        let hold_end = lift + RESTART_DELAY * HOLD_SHARE;
-        assert_eq!(at(&chooser, hold_end - 1.0), 1.0, "held at full growth");
-        let recede_end = hold_end + RECEDE_MS;
-        let late = at(&chooser, (hold_end + recede_end) / 2.0);
-        assert!(
-            (0.0..1.0).contains(&late),
-            "halfway out the mark is part-dissolved: {late}"
-        );
-        assert_eq!(
-            at(&chooser, recede_end),
-            0.0,
-            "and lands back at rest, not past it"
-        );
-    }
-
-    #[test]
     fn the_flood_recedes_after_the_hold_and_ends_at_the_reset() {
         let mut chooser = drawing();
-        let winner = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        let winner = chooser.draw(0.0, 0).expect("a winner");
         let (w, h): (f64, f64) = (1080.0, 2340.0);
         let opened = (w * w + h * h).sqrt() + MARK_RADIUS;
         chooser.set_viewport(w, h);
@@ -1744,7 +1609,7 @@ mod tests {
         let mut chooser = drawing();
         chooser.pointer_up(1, 100.0);
         assert!(!chooser.is_drawing(), "one player left: no window");
-        assert!(chooser.draw(after_window(), 0, 0.0).is_none());
+        assert!(chooser.draw(after_window(), 0).is_none());
         // Three fingers, one leaves, two remain: the window runs and the
         // departing mark is not among the candidates.
         let mut chooser = Chooser::new();
@@ -1752,7 +1617,7 @@ mod tests {
         chooser.pointer_down(2, 10.0, 10.0, 0.0, 0.0);
         chooser.pointer_down(3, 20.0, 20.0, 0.0, 0.0);
         chooser.pointer_up(3, 100.0);
-        let winner = chooser.draw(after_window(), 2, 0.0).expect("two players");
+        let winner = chooser.draw(after_window(), 2).expect("two players");
         assert!(
             winner != 3,
             "an index into the departing mark must wrap to a real player"
@@ -1769,7 +1634,7 @@ mod tests {
     #[test]
     fn the_losers_are_swallowed_by_the_flood_not_taken_away() {
         let mut chooser = drawing();
-        let _ = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        let _ = chooser.draw(0.0, 0).expect("a winner");
 
         // Every loser is marked departing-swallowed with the draw as its anchor.
         let losers: Vec<&Player> = chooser
@@ -1798,7 +1663,7 @@ mod tests {
     #[test]
     fn a_touch_on_the_flood_cancels_and_starts_a_fresh_round() {
         let mut chooser = drawing();
-        let winner = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        let winner = chooser.draw(0.0, 0).expect("a winner");
         let (w, h) = (1080.0, 2340.0);
 
         // Cancel halfway through the hold: the overlay exists, back-dated so it
@@ -1846,7 +1711,7 @@ mod tests {
         // already receding must not jump back to the small spotlight and
         // re-expand from there.
         let mut chooser = drawing();
-        let winner = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        let winner = chooser.draw(0.0, 0).expect("a winner");
         let (w, h): (f64, f64) = (1080.0, 2340.0);
         let opened = (w * w + h * h).sqrt() + MARK_RADIUS;
         chooser.set_viewport(w, h);
@@ -1886,7 +1751,7 @@ mod tests {
         let mut chooser = drawing();
         // Index 0 names pointer 1, so 1 wins and 2 was swallowed -- with its
         // finger still on the glass.
-        let winner = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        let winner = chooser.draw(0.0, 0).expect("a winner");
         assert_eq!(winner, 1);
         chooser.set_viewport(1080.0, 2340.0);
         chooser.pointer_up(winner, CHOSEN_PLAYER_ANIMATION_TIME_MS);
@@ -1944,11 +1809,11 @@ mod tests {
         let mut a = Chooser::new();
         a.pointer_down(1, 100.0, 100.0, 0.0, 0.0);
         a.pointer_down(2, 500.0, 900.0, 0.0, 0.0);
-        let _ = a.draw(0.0, 0, 0.0);
+        let _ = a.draw(0.0, 0);
         let mut b = Chooser::new();
         b.pointer_down(1, 500.0, 900.0, 0.0, 0.0);
         b.pointer_down(2, 100.0, 100.0, 0.0, 0.0);
-        let _ = b.draw(0.0, 0, 0.0);
+        let _ = b.draw(0.0, 0);
 
         let at = CHOSEN_PLAYER_ANIMATION_TIME_MS / 2.0;
         let one = a.flood_hole(at, 1080.0, 2340.0).expect("a hole");
@@ -2045,30 +1910,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_is_the_disc_darkened_not_lightened() {
-        // The exact inverse of the previous build, and the kind of error that reads
-        // as plausible: a ring is expected to be a lighter tint.
-        // Measured on a neutral grey mark, where there is no hue to confuse the
-        // reading: disc rgb(229,229,229), ring rgb(177,177,177) on all three
-        // channels. The per-channel equality is the point -- it is a pure lightness
-        // change, so scaling the lightness is exactly right and any hue shift is not.
-        const {
-            assert!(
-                RING_DARKEN < 1.0,
-                "the ring is darker than its disc, not lighter"
-            );
-            assert!((RING_DARKEN - 0.773).abs() < 0.01, "at the measured 0.773");
-        }
-        assert!(
-            (RING_DARKEN - 0.773).abs() < 0.01,
-            "at the measured 0.773, got {RING_DARKEN}"
-        );
-        let warm = Player::color(1);
-        let cool = Player::color(4);
-        assert_ne!(warm, cool, "the hue formula is untouched by this");
-    }
-
-    #[test]
     fn a_finger_lifting_restarts_the_clock_like_a_finger_landing() {
         // The bug this exists for: three fingers down at t=0 with one lifting at
         // t=100 leaves two marks that loaded long ago, so a plain maximum over every
@@ -2123,7 +1964,7 @@ mod tests {
         let mut chooser = Chooser::new();
         chooser.pointer_down(1, 0.0, 0.0, 0.0, 0.0);
         chooser.pointer_down(2, 10.0, 10.0, 0.0, 0.0);
-        let winner = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        let winner = chooser.draw(0.0, 0).expect("a winner");
         chooser.pointer_up(winner, 10.0);
 
         // A landing finger during the hold is a *cancel* now, not a dropped
@@ -2271,9 +2112,9 @@ mod tests {
     }
 
     #[test]
-    fn a_loading_sweep_is_the_players_own_colour() {
-        // A fixed pale colour is orange against every hue that is not orange, so the
-        // sweep would belong to whichever player happened to be orange.
+    fn the_halo_is_the_players_own_colour_lightened() {
+        // A fixed pale colour is orange against every hue that is not orange, so
+        // the halo track would belong to whichever player happened to be orange.
         let mut chooser = Chooser::new();
         chooser.pointer_down(1, 0.0, 0.0, 0.0, 0.0);
         chooser.pointer_down(4, 10.0, 10.0, 0.0, 0.0);
@@ -2282,151 +2123,56 @@ mod tests {
 
         assert_ne!(a.color_of(), b.color_of(), "the players differ in colour");
         assert_ne!(
-            a.loading_color(),
-            b.loading_color(),
-            "so their loading sweeps must differ too"
+            a.halo_color(),
+            b.halo_color(),
+            "so their halo tracks must differ too"
         );
-        assert_ne!(a.loading_color(), a.color_of());
-        assert_ne!(a.loading_color(), a.ring_color());
+        assert_ne!(a.halo_color(), a.color_of(), "lighter than the disc");
+        // The reference's mix: 55% of the way to white, in lightness terms.
+        let lightness = |colour: &str| -> f64 {
+            colour
+                .trim_start_matches("hsl(")
+                .split(',')
+                .nth(2)
+                .expect("lightness")
+                .trim()
+                .trim_end_matches("%)")
+                .parse()
+                .expect("a percent")
+        };
+        let (halo, disc) = (lightness(&a.halo_color()), lightness(&a.color_of()));
+        assert!((halo - (disc + (100.0 - disc) * 0.55)).abs() < 0.1);
     }
 
     #[test]
-    fn a_loading_closes_from_both_sides_and_meets_opposite() {
-        // The sweep is two halves growing from one origin, in opposite directions,
-        // meeting exactly opposite when it is finished.
-        let origin = 0.7_f64;
-        let arcs = sweep_arcs(origin, 1.0);
-        let (from_a, to_a) = arcs[0];
-        let (from_b, to_b) = arcs[1];
-
-        let a = to_a - from_a;
-        let b = to_b - from_b;
+    fn the_wedge_spins_and_starts_apart_per_finger() {
+        // The shared spin advances with time; the per-id offset spreads the
+        // marks around it; everything stays inside one turn so no canvas has
+        // to draw an astronomically large angle.
+        let start = 1000.0;
+        let first = wedge_angle(start, start, 1);
+        assert!((0.0..std::f64::consts::TAU).contains(&first));
+        // Advances at SPIN_SPEED_RAD_PER_S.
+        let later = wedge_angle(start + 1000.0, start, 1);
+        let delta = (later - first).rem_euclid(std::f64::consts::TAU);
+        let want = SPIN_SPEED_RAD_PER_S; // one second, modulo the turn
         assert!(
-            (a - std::f64::consts::PI).abs() < 1e-9,
-            "each side sweeps exactly half the circle: {a}"
+            (delta - want.rem_euclid(std::f64::consts::TAU)).abs() < 1e-9,
+            "one second turned the wedge {delta}, not {want}"
         );
+        // Per-id offsets differ and stay deterministic.
+        assert_ne!(wedge_angle(start, start, 1), wedge_angle(start, start, 2));
+        assert_eq!(wedge_angle(start, start, 3), wedge_angle(start, start, 3));
+        // A huge pointer id stays bounded -- iOS reports ids near 1.7e9, and a
+        // canvas arc with an angle that large silently draws nothing.
+        let huge = wedge_angle(start, start, 1_700_000_000);
+        assert!((0.0..std::f64::consts::TAU).contains(&huge));
+        // Elapsed-time anchoring: the same elapsed span gives the same angle
+        // wherever it happens in the session.
         assert!(
-            (a + b - std::f64::consts::TAU).abs() < 1e-9,
-            "and together they cover the ring, not a part of it: {}",
-            a + b
-        );
-        // They start together at the origin...
-        assert!(
-            (from_a - origin).abs() < 1e-12 && (to_b - origin).abs() < 1e-12,
-            "both sides start at the origin: {from_a} and {to_b}"
-        );
-        // ...and finish together opposite it: `to_a` is the clockwise side's far
-        // end and `from_b` the anticlockwise side's, and both are the origin plus
-        // half a turn.
-        let turn = std::f64::consts::TAU;
-        let far_a = to_a.rem_euclid(turn);
-        let far_b = from_b.rem_euclid(turn);
-        assert!(
-            (far_a - far_b).abs() < 1e-9,
-            "and finish together at {far_a} against {far_b}"
-        );
-        assert!(
-            (far_a - origin.rem_euclid(turn) - std::f64::consts::PI).abs() < 1e-9,
-            "which is half a turn round from the origin, i.e. opposite it: {far_a}"
-        );
-    }
-
-    #[test]
-    fn a_loading_is_two_sides_going_opposite_ways_from_one_origin() {
-        // The shape itself, as opposed to the arithmetic of how far round each side
-        // has got. A one-sided sweep -- the thing this replaced -- returns two arcs
-        // where the second is degenerate, and every other test here still passes on
-        // it.
-        let origin = 0.9_f64;
-        let (a_from, a_to) = sweep_arcs(origin, 0.5)[0];
-        let (b_from, b_to) = sweep_arcs(origin, 0.5)[1];
-
-        // One side runs anticlockwise *back* from the origin, the other clockwise
-        // *forward* from it. The canvas grows an arc from its smaller start angle to
-        // its larger, so the second side is written reversed.
-        assert!(
-            (a_to - a_from) > 0.0,
-            "the clockwise side runs forward from the origin"
-        );
-        assert!(
-            (b_to - b_from) > 0.0,
-            "and the other is written in reverse, so the canvas can draw it"
-        );
-        assert!(
-            (a_from - b_from) > 0.0,
-            "the two occupy opposite halves of the circle, not the same one: \
-             {a_from} against {b_from}"
-        );
-        // Both start at the origin, so the loading begins as a point there rather
-        // than somewhere else on the ring.
-        assert!(
-            (a_from - origin).abs() < 1e-12 && (b_to - origin).abs() < 1e-12,
-            "both sides start at the origin"
-        );
-        // Neither side is degenerate at any point in the loading: a one-sided sweep
-        // returns one full half and one of zero length, so "both positive" holds for
-        // the first and "both equal" for neither. The shape is pinned by the ratio
-        // and by the sides starting from opposite ends of the origin.
-        for step in 1..=20 {
-            let arcs = sweep_arcs(origin, f64::from(step) / 20.0);
-            let a = arcs[0].1 - arcs[0].0;
-            let b = arcs[1].1 - arcs[1].0;
-            assert!(
-                a > 0.0 && b > 0.0,
-                "both sides are live at step {step}: {a} and {b}"
-            );
-            assert!(
-                (a - b).abs() < 1e-12,
-                "and they are the same length, so neither is degenerate: {a}, {b}"
-            );
-            // Neither is the whole circle: each is half of the progress, so a
-            // single side covering all of it -- the sweep this replaced -- cannot
-            // pass.
-            assert!(
-                a <= std::f64::consts::PI + 1e-9,
-                "and each is at most half a turn at step {step}: {a}"
-            );
-            assert!(
-                arcs[0].0 - arcs[1].0 > 0.0,
-                "and they start from opposite sides of the origin: {} against {}",
-                arcs[0].0,
-                arcs[1].0
-            );
-        }
-    }
-
-    #[test]
-    fn a_loading_starts_nothing_and_grows_from_both_ends() {
-        let origin = 2.1_f64;
-        // Nothing at the start: both halves are zero-length, so the loading is
-        // invisible rather than a dot that has to be hidden.
-        let start = sweep_arcs(origin, 0.0);
-        assert!((start[0].1 - start[0].0).abs() < 1e-12);
-        assert!((start[1].1 - start[1].0).abs() < 1e-12);
-
-        let mid = sweep_arcs(origin, 0.5);
-        let a = mid[0].1 - mid[0].0;
-        let b = mid[1].1 - mid[1].0;
-        assert!((a - b).abs() < 1e-12, "the two sides stay the same length");
-        assert!(a > 0.0, "and both are growing");
-
-        // Monotone in progress.
-        let mut last = 0.0_f64;
-        for step in 0..=40 {
-            let arcs = sweep_arcs(origin, f64::from(step) / 40.0);
-            let grown = (arcs[0].1 - arcs[0].0) + (arcs[1].1 - arcs[1].0);
-            assert!(grown >= last - 1e-12, "not monotone at step {step}");
-            last = grown;
-        }
-        assert_eq!(
-            sweep_arcs(origin, 2.0),
-            sweep_arcs(origin, 1.0),
-            "clamped above"
-        );
-        assert_eq!(
-            sweep_arcs(origin, -1.0),
-            sweep_arcs(origin, 0.0),
-            "and below"
+            (wedge_angle(1_000_000.0, 1_000_000.0 - 500.0, 7) - wedge_angle(500.0, 0.0, 7)).abs()
+                < 1e-9,
+            "the spin does not drift with the clock"
         );
     }
 
@@ -2440,7 +2186,10 @@ mod tests {
         chooser.pointer_down(3, 90.0, 90.0, 0.0, 4.5);
         let origins: Vec<f64> = chooser.players().map(|p| p.load_origin).collect();
         assert_eq!(origins, vec![0.25, 1.75, 4.5], "each mark keeps its own");
-        assert_ne!(sweep_arcs(0.25, 0.5), sweep_arcs(1.75, 0.5));
+        // The unfurl is centred on the origin: from - half to origin + half, so
+        // two different origins put the growing gap in different places.
+        let (w, half) = (origins[0], 0.7);
+        assert_ne!((w - half, w + half), (origins[1] - half, origins[1] + half));
     }
 
     #[test]
@@ -2471,9 +2220,7 @@ mod tests {
         let ready = chooser.ready_at().expect("a window");
         assert!(!chooser.is_chosen(), "nobody has won yet");
 
-        let winner = chooser
-            .draw(ready + DRAWING_TIME_MS, 0, 0.0)
-            .expect("a winner");
+        let winner = chooser.draw(ready + DRAWING_TIME_MS, 0).expect("a winner");
 
         // The window is over, so the draw no longer has a progress to report...
         assert!(
@@ -2577,7 +2324,7 @@ mod tests {
             chooser.pointer_down(3, 1.0, 2.0, 0.0, 0.0);
             chooser.pointer_down(1, 3.0, 4.0, 0.0, 0.0);
             chooser.pointer_move(3, 9.0, 9.0);
-            let _ = chooser.draw(DRAWING_TIME_MS, 1, 0.0);
+            let _ = chooser.draw(DRAWING_TIME_MS, 1);
             chooser
         }
         assert_eq!(run(), run());

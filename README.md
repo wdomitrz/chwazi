@@ -49,8 +49,10 @@ across, pulsing between 0.935× and 1.065× its size, in a colour spread around 
 wheel by `hsl(pointerId * 223 + 263, 100%, 40%)`. The sizes are measured off
 screen recordings of the native app, not guessed, and the canvas is drawn at the
 screen's full pixel density so the edges are smooth; the timing is taken from
-kraphtuos/chwazi. A white arc sweeps each ring while a draw
-runs. Two or more players and 2500ms of stillness choose one at random; the
+kraphtuos/chwazi. Each ring arrives as a light track and a spinning wedge of
+the player's colour eats it as the draw runs; the winner's ring keeps the
+wedge's colour. Two or more players and 2500ms of stillness choose one at
+random; the
 losers fade out under the winner's colour as it floods the screen, the winner's
 own mark grows with its colour and is left visible as a hole in it, and after a
 hold the colour recedes — or a touch cancels it at once — leaving the app ready
