@@ -699,10 +699,8 @@ fn the_mark_is_three_bands_in_measured_order() {
     let ring = draw
         .find("RING_STROKE_RADIUS * scale")
         .expect("the ring radius");
-    let sweep = draw.find("let draw_ring =").expect("the ring, drawn");
-    let finished = draw
-        .find("player.ring_color()")
-        .expect("the resting ring's tint");
+    let sweep = draw.find("let stroke =").expect("the ring, drawn");
+    let finished = draw.find("player.halo_color()").expect("the track's tint");
     assert!(
         disc < ring && ring < sweep && sweep < finished,
         "draw order must be disc ({disc}), ring radius ({ring}), the ring ({sweep}), \
@@ -771,12 +769,12 @@ fn the_mark_is_three_bands_in_measured_order() {
             "{fixed} is a fixed pale colour; the loadings must use the player's own"
         );
     }
-    // Both loadings ask the player for its own colours: the registration draws the
-    // ring slightly brighter than it will rest, and the draw window covers that ring
-    // in the player's colour at full strength.
+    // Both loadings ask the player for its own colours: the track is the halo
+    // tint (the player's colour lightened) and the wedge is the player's
+    // colour at full strength.
     assert!(
-        code.contains("player.loading_color()") && code.contains("player.ring_color()"),
-        "both loadings must take their colours from the player"
+        code.contains("player.halo_color()"),
+        "the track's tint must come from the player"
     );
     assert!(
         !code.contains("DOT_COLOUR"),
@@ -801,20 +799,21 @@ fn the_mark_colours_are_measured() {
         "lightness is {lightness}%; the native median is 49%"
     );
     assert!(
-        chooser.contains("DOT_COLOUR") && chooser.contains("RING_DARKEN"),
-        "the loadings' colour and the ring's darkening must be the sampled ones"
+        chooser.contains("DOT_COLOUR"),
+        "the centre dot's colour must be the sampled one"
     );
 }
 
 #[test]
 fn the_two_loadings_are_different_gestures() {
-    // A finger lands: the ring arrives, slightly brighter than it will rest, and
-    // settles in place. That is the first loading.
+    // A finger lands: its halo track unfurls both ways from that mark's own
+    // random point, in a light tint of the player's colour. That is the first
+    // loading.
     //
-    // The draw window: the ring the first loading left behind is *covered* in the
-    // player's own colour. It is not a second sweep that makes the loaded ring
-    // disappear and then loads it again from nothing -- the difference between the
-    // two stages is a colour filling the band, not a length of arc growing.
+    // The draw window: a wedge in the player's full colour grows *over* the
+    // track, from a per-finger angle that spins. The wedge eating the track is
+    // the countdown; when it has eaten all of it the ring is the player's own.
+    // This is the reference's own halo mechanism, on this app's band geometry.
     let ui = std::fs::read_to_string(root().join("src/ui.rs")).expect("src/ui.rs");
     let draw = ui
         .split("fn draw_player(")
@@ -826,94 +825,95 @@ fn the_two_loadings_are_different_gestures() {
     let code = strip_rust_comments(draw);
     let flat: String = code.split_whitespace().collect();
 
+    // The track is driven by the finger's own registration.
     assert!(
-        flat.contains("ifletSome(t)=loading{"),
-        "the first loading must be a distinct branch"
-    );
-    assert!(
-        flat.contains("draw_ring(0.0,TWO_PI,&ring);")
-            && flat.contains("chooser::sweep_arcs(draw_origin,t)"),
-        "the second loading must draw the resting ring first and then cover it"
-    );
-    // The resting ring is laid down before the fill that covers it.
-    let under = flat
-        .find("draw_ring(0.0,TWO_PI,&ring);")
-        .expect("the resting ring");
-    let over = flat.find("sweep_arcs(draw_origin,t)").expect("the fill");
-    assert!(
-        under < over,
-        "the ring must be drawn before the colour covers it"
+        code.contains("let track = loading.unwrap_or(1.0);"),
+        "the halo track's extent is the finger's own registration"
     );
     assert!(
-        flat.contains("&loaded") && flat.contains("&ring") && flat.contains("&colour"),
-        "three distinct colours: the loading tint, the resting ring, and the fill"
+        flat.contains("iftrack<1.0{"),
+        "a partial track unfurls; a complete one is the whole circle"
     );
-
-    // Both loadings sweep from their own origin, in two halves, meeting opposite.
-    //
-    // A single sweep from a fixed 135 degrees is what this replaced: it reads as a
-    // dial, and every mark on a table fills in lockstep from the same point, so the
-    // marks stop reading as belonging to particular fingers.
+    // The track builds both ways from the player's own random origin -- one
+    // call, centred on it, not two mirrored halves from a fixed angle.
     assert!(
-        flat.contains("chooser::sweep_arcs(load_origin,t)")
-            && flat.contains("chooser::sweep_arcs(draw_origin,t)"),
-        "both loadings must sweep from their own origin, in two halves"
+        flat.contains("(load_origin-half,load_origin+half)"),
+        "the track unfurls both ways from the mark's own origin"
     );
-    assert!(
-        !code.contains("LOADING_ARC_START"),
-        "there is no fixed loading origin any more"
-    );
-    // The two arcs are stroked by looping over both, not by drawing one and
-    // mirroring: a mirror is the same shape twice and cannot be told apart if a
-    // half is ever a different length.
-    assert_eq!(
-        flat.matches("for(from,to)inchooser::sweep_arcs(").count(),
-        2,
-        "each loading strokes both of its halves"
-    );
-    // And each side is read from that player's own random origin rather than a
-    // literal. A fixed literal here would make every mark on a table fill in
-    // lockstep, which is what this change exists to stop -- and a test that only
-    // checks the call site cannot see it, because the call site looks the same
-    // either way. Both mutations below are caught by this and by nothing else.
     assert!(
         code.contains("let load_origin = player.load_origin;"),
-        "the registration must sweep from the player's own origin"
+        "the origin is the player's own, not a literal"
     );
     assert!(
-        !code.contains("2.35619449") && !code.contains("135.0"),
+        !code.contains("LOADING_ARC_START") && !code.contains("2.35619449"),
         "and no fixed angle may stand in for it"
     );
+
+    // The wedge grows over the track from the spinning per-finger angle.
     assert!(
-        code.contains("let draw_origin = app_draw_origin;"),
-        "the selection must sweep from the draw's own origin"
+        flat.contains("ifletSome(t)=draw{"),
+        "the wedge is a distinct branch, only while the draw window runs"
+    );
+    assert!(
+        flat.contains("start+t*TWO_PI)"),
+        "the wedge's length is the draw window's progress, over the track"
+    );
+    assert!(
+        flat.contains("letstart=wedge;"),
+        "the wedge starts at the mark's own spun angle, passed down from paint"
     );
 
-    // The winner's ring keeps the colour the draw covered it in.
+    // Three colours with three meanings: the halo track (light tint), the
+    // wedge and a winner's settled ring (the player's full colour), and the
+    // disc. The track's tint comes from the player, as everything coloured
+    // here does -- no fixed pale colour anywhere in the loading.
     assert!(
-        code.contains("app_is_chosen: bool"),
+        flat.contains("&halo") && flat.contains("&colour"),
+        "the track is the halo tint and the wedge is the player's colour"
+    );
+    assert!(
+        code.contains("player.halo_color()"),
+        "the halo tint is the player's own"
+    );
+    for fixed in ["DOT_COLOUR", "LOADING_COLOR"] {
+        assert!(
+            !code.contains(fixed),
+            "{fixed} is a fixed pale colour; the halo must use the player's own"
+        );
+    }
+
+    // A winner's ring keeps the wedge's colour; a player still waiting shows
+    // the halo track. `app_is_chosen` is still the one bit that tells them
+    // apart, because `draw` is `None` before a draw opens and after it ends.
+    assert!(
+        ui.contains("app_is_chosen: bool"),
         "the drawing needs to know whether this player was chosen, or it cannot \
          tell a winner from a player who is merely waiting"
     );
     assert!(
-        flat.contains("ifapp_is_chosen{draw_ring(0.0,TWO_PI,&colour);"),
-        "a chosen player's ring must be drawn in the full colour, not the resting \
-         tint -- the draw covers it in and it keeps that"
+        code.contains("app_is_chosen,"),
+        "the Mark struct's destructuring must carry the chosen flag into the body"
     );
-    let last_stroke = code.rsplit("draw_ring(").next().expect("the last stroke");
     assert!(
-        last_stroke.contains("&ring)"),
-        "a player who has not won still rests at the dim tint, as the last stroke: \
-         {last_stroke}"
+        flat.contains("ifapp_is_chosen{stroke(0.0,TWO_PI,&colour,false);}else{stroke(0.0,TWO_PI,&halo,false);}"),
+        "a winner's ring is the colour that ate the track; a waiter's is the track"
+    );
+
+    // Round caps while anything is partial -- a growing arc with butt caps
+    // reads as clipped, not growing -- and butt caps on the settled ring.
+    assert!(
+        flat.contains("letstroke=|from:f64,to:f64,style:&str,round_caps:bool|"),
+        "the stroke helper takes the cap style"
+    );
+    assert!(
+        flat.contains("stroke(from,to,&halo,track<1.0)"),
+        "the partial track is round-capped"
+    );
+    assert!(
+        flat.contains("\"round\"") && flat.contains("\"butt\""),
+        "both cap styles are real"
     );
 }
-/// The start screen is bare.
-///
-/// The native app's start screen carries three things this one has no business
-/// having: a play counter ("You made 53 Chwazi's"), a prompt, and two menu icons in
-/// corners. All three are out — a counter is state this app does not keep, a
-/// prompt is in the way of the thing being looked at, and menu icons are a settings
-/// screen this app does not have. The canvas is the whole interface.
 #[test]
 fn the_start_screen_is_bare() {
     let page = shell();

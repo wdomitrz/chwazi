@@ -99,7 +99,13 @@ the constant it was taken from.
 | `DRAWING_TIME_MS` | 2000 | kraphtuos `SELECT_DELAY` (was 2400; the original web app's 2500) |
 | `CHOSEN_PLAYER_ANIMATION_TIME_MS` | 600 | kraphtuos `ANIM_ONE` (was 300; native measured 130) |
 | `RESTART_DELAY` | 1500 | kraphtuos `HOLD_TIME` 0.8s + `EXIT_ONE` 0.7s (was 2000) |
+| `SHRINK_TIME_MS` | 380 | kraphtuos `SHRINK_TIME`, a lifted mark shrinking away |
+| `RECEDE_MS` | 700 | kraphtuos `EXIT_ONE`, the flood receding after the hold |
+| `CANCEL_MS` | 320 | kraphtuos `EXIT_FAST`, a touch whooshing the flood away |
+| `SPIN_SPEED_RAD_PER_S` | 4.5 | kraphtuos `SPIN_SPEED`, the countdown wedge's spinning start |
+| halo track tint | colour +55% lightness | kraphtuos `lerp_col(col, white, 0.55)` |
 | `SCALING_PERIOD_MS` | 1570.8 | kraphtuos bobs at 4 rad/s → 2π/4 ≈ 1570.8ms (native measured 808) |
+| pulse desync | id × 2.3 rad | kraphtuos's per-ring bob seed, `(seed * 2.3) mod 2π` |
 | `MAX_PULSE_SCALE` | 0.065 | pulse extremes 53.3 and 60.7 CSS px on an indicator-off recording |
 | whole mark | 80 CSS px across | a player circle is 241 native px on a 1080px/3x screen |
 | `MARK_RADIUS` | 57 | the ring band's outer edge, measured on indicator-off frames |
@@ -109,7 +115,65 @@ the constant it was taken from.
 The wait a player feels is `REGISTRATION_TIME_MS + DRAWING_TIME_MS` — 2500ms from
 the last change to who is on the glass, exactly kraphtuos's `RING_BUILD +
 SELECT_DELAY` — and the glass is ready again `RESTART_DELAY` (1.5s) after the
-winner lifts, against kraphtuos's 1.5s of hold plus exit.
+winner lifts: 800ms of hold, then the flood receding over `RECEDE_MS`, the same
+two beats kraphtuos plays. A touch during the result cancels it outright, so in
+practice the wait ends when the next hand lands.
+
+## Exits and the reveal, December 2026
+
+Five behaviours adopted from kraphtuos/chwazi, on the user's list; the geometry
+and colour of the marks are still this app's own.
+
+- **Lifted fingers shrink away** (`SHRINK_TIME_MS`, smoothstep, anchored to the
+  lift) instead of vanishing between frames. A departing mark is still in the
+  map until its shrink finishes — `len`, the draw candidates, the draw clock
+  and the two-player minimum all ignore it, so it can never win and never hold
+  a window open. `tick` sweeps finished marks.
+- **The losers are swallowed** rather than removed at the draw: they fade out
+  under the winner's colour along the flood's own progress (gone by the
+  halfway point of the wipe) and their fingers — still on the glass — re-emerge
+  as the colour later leaves.
+- **The reveal eases.** The hole closes on `1-(1-r)²` (kraphtuos's shape —
+  most of the colour arrives early instead of stalling while the hole is
+  huge). The winner's mark keeps its own size: the user asked for that growth
+  taken back out, so the flood is the reveal and the mark is not rescaled.
+- **The flood recedes after the hold.** `RESTART_DELAY` is 800ms of hold plus
+  700ms of recede (`HOLD_SHARE` divides them); the hole re-opens on the same
+  smoothstep, the winner dissolves along with it, and the reset clears an
+  already-empty picture at the end of the recede.
+- **A touch cancels the result.** A `pointerdown` while a winner is showing
+  hands the flood to an overlay (`CANCEL_MS`, the reference's back-dating
+  through `inv_smoothstep`, so a cancel mid-recede continues from the exact
+  size the flood was at — `set_viewport` keeps the screen current because that
+  arithmetic is *not* viewport-free), spends the result, and keeps every finger
+  still on the glass as the players of the fresh round. The cancelling touch
+  itself is not a player.
+
+## The halo, December 2026
+
+The two loadings are now the reference's own halo mechanism, on this app's band
+geometry — the user asked to "handle it the same way":
+
+- The **track**: a light tint of the player's colour (its lightness raised 55%
+  of the way to white, the reference's `lerp_col(col, white, 0.55)`), unfurling
+  both ways from the mark's own random `load_origin` as the finger arrives.
+  Round caps while partial. This replaces both the old "ring is the loading"
+  sweep and the darker resting ring.
+- The **wedge**: the player's full colour growing over the track as the draw
+  window runs, from a per-finger angle that spins —
+  `wedge_angle(t) = (SPIN_SPEED_RAD_PER_S · elapsed + id × 2.3) mod 2π`. The
+  modulo is load-bearing: iOS reports ids near 1.7e9, and an arc whose start
+  angle is astronomically large is one Safari silently refuses to draw.
+- A **winner's ring keeps the wedge's colour**; a player still waiting shows
+  the track. The old `RING_DARKEN` darker-ring-at-rest is gone — the mark's
+  disc and ring are one colour once loaded, and `ring_color` with it.
+- The per-draw `draw_origin` is gone with the old per-draw sweep: the halo is
+  per finger. `draw` takes no angle, and `Chooser::draw_origin` is gone.
+
+Each mark's pulse is desynced by its pointer id —
+`pulse_phase_for` spreads ids around the cycle with the reference's ×2.3 rad —
+so a table of fingers breathes organically instead of in unison. The amplitude
+and period are still this app's own.
 
 The sizes above changed most from the 2013 original, and both changed for the
 same reason: the original's values are a third to a quarter again as slow as the
@@ -215,7 +279,7 @@ cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
 cargo test --locked
 ```
 
-- `src/chooser.rs` has 47 unit tests over the pointer state machine: add, move,
+- `src/chooser.rs` has 57 unit tests over the pointer state machine: add, move,
   lift, cancel, the two-player minimum, every draw-timer restart rule, winner
   selection and its anchoring, the `RESTART_DELAY` reset and its boundary, the pulse, the
   winner-radius geometry and the colour formula. `tests/shell.rs` asserts the
@@ -270,7 +334,8 @@ test:
 - **The reset is `RESTART_DELAY` (1.5s) after the winner lifts**, not after the
   draw. The winner's circle stays on screen after every other finger has left,
   because it is the hole in the colour, and the app is only reusable once it has
-  gone.
+  gone. Since December 2026 that delay is hold-plus-recede, and a touch can
+  cancel it outright -- see "Exits and the reveal" above.
 
 One deliberate difference: the animation-frame loop is **one** `Closure` for the
 life of the page. A `requestAnimationFrame` callback that forgets a fresh
