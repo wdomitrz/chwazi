@@ -889,11 +889,18 @@ fn the_two_loadings_are_different_gestures() {
         "the selection must sweep from the draw's own origin"
     );
 
-    // The winner's ring keeps the colour the draw covered it in.
+    // The winner's ring keeps the colour the draw covered it in. The flag is a
+    // named field of the `Mark` struct now -- declared beside it, destructured
+    // in the function -- but it is still the one bit that tells a winner from a
+    // player who is merely waiting.
     assert!(
-        code.contains("app_is_chosen: bool"),
+        ui.contains("app_is_chosen: bool"),
         "the drawing needs to know whether this player was chosen, or it cannot \
          tell a winner from a player who is merely waiting"
+    );
+    assert!(
+        code.contains("app_is_chosen,"),
+        "the Mark struct's destructuring must carry the chosen flag into the body"
     );
     assert!(
         flat.contains("ifapp_is_chosen{draw_ring(0.0,TWO_PI,&colour);"),

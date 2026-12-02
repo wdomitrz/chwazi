@@ -215,6 +215,52 @@ pub const CHOSEN_PLAYER_ANIMATION_TIME_MS: f64 = 600.0;
 /// this app to take.
 pub const SCALING_PERIOD_MS: f64 = 1570.8;
 
+/// How long a mark takes to shrink away once its own finger has lifted.
+///
+/// 380ms, from the implementation this app's feel follows (kraphtuos/chwazi's
+/// `SHRINK_TIME`). A finger that leaves the glass leaves a hole in the picture
+/// the frame before it left occupied; an eased shrink over this long reads as
+/// the mark letting go rather than the screen losing a pixel of it.
+///
+/// Like the reference, this is drawn against an absolute timestamp -- the
+/// moment of the lift -- rather than integrated per frame, so dropped frames
+/// during a busy lift never accumulate into visible stutter.
+pub const SHRINK_TIME_MS: f64 = 380.0;
+
+/// How far the losing marks are gone when the flood has covered half the
+/// screen.
+///
+/// The reference loses its rings "gone by a third in": a linear fade and
+/// shrink driven by the flood's own progress, finished by the time the colour
+/// arrives. This app fades the losers along the flood's progress and shrinks
+/// them to two thirds of their size at the halfway point of the wipe -- close
+/// to the same shape, expressed against the flood rather than on a clock of
+/// its own, so a slower or faster wipe carries them at the same relative pace.
+pub const SWALLOW_AT_HALF: f64 = 2.0 / 3.0;
+
+/// How far the flood recedes once the hold ends, as a share of the whole.
+///
+/// The reference recedes the flood over `EXIT_ONE` (0.7s) by easing the
+/// spotlight hole back out to the corners; this app draws the same beat as its
+/// existing wipe run in reverse, over the same 0.7s. [`RESTART_DELAY`] is the
+/// hold (800ms) plus this (700ms), matching the reference's hold-then-exit;
+/// the reset itself still clears in one frame at the end of the recede.
+pub const RECEDE_MS: f64 = 700.0;
+
+/// The fraction of [`RESTART_DELAY`] that is hold, before the recede starts.
+pub const HOLD_SHARE: f64 = 800.0 / 1500.0;
+
+/// How fast a touch on the flooded screen whooshes the colour away.
+///
+/// 320ms, from the reference's `EXIT_FAST`. This is what makes the post-choice
+/// wait skippable: a touch during the flood -- while it runs, while it sits,
+/// or while it recedes -- hands the colour to an overlay that whooshes out
+/// over this long, and the round is over now rather than when the hold
+/// expires. The overlay runs on the recede's own eased geometry, back-dated
+/// from the size the flood was at the instant of the touch, so a cancel never
+/// jumps.
+pub const CANCEL_MS: f64 = 320.0;
+
 /// Radius the winner's mark takes once the flood has finished.
 ///
 /// 104 CSS px, measured as the outer edge of the black annulus that separates the
@@ -222,20 +268,31 @@ pub const SCALING_PERIOD_MS: f64 = 1570.8;
 /// a recording where it sits at 103.8 to 104.3.
 pub const WINNER_RADIUS: f64 = 104.0;
 
+/// How far the winner's ring grows while its colour floods the screen.
+///
+/// The reference's `WIN_GROW`: the winning mark ends at 1.25× its base radius,
+/// growing along with the flood so the reveal reads as the colour *arriving at*
+/// the winner rather than merely covering them. Here the growth is driven by
+/// the flood's reveal progress and the ring scales up to
+/// [`MARK_RADIUS`] × (1 + this) -- a fraction, not an absolute, so it follows
+/// the mark's measured geometry rather than replacing it.
+pub const WINNER_GROW: f64 = 0.25;
+
 /// How long the app holds the flooded screen after the winner lifts, and how
 /// much longer the colour takes to clear.
 ///
 /// Both from the implementation this app's timing follows: kraphtuos/chwazi's
 /// `HOLD_TIME` (0.8s) and `EXIT_ONE` (0.7s). There the hold *is* the release --
-/// the winner's colour recedes over `EXIT_ONE` -- and this app draws the same
-/// two beats: the flooded screen rests while the winner's finger is up, then
-/// the choice clears and the glass is ready again 1.5 seconds after the lift,
-/// against the 2.0 this app had before.
+/// the winner's colour recedes over `EXIT_ONE` -- and this app now draws the
+/// same two beats: the flooded screen rests while the winner's finger is up
+/// ([`HOLD_SHARE`] of this), then the wipe reverses over [`RECEDE_MS`] and the
+/// glass is ready again.
 ///
-/// [`RESTART_DELAY`] is the whole of it, and remains timed from the winner
-/// lifting, not from the draw: the winner's circle stays on screen after every
-/// other finger has left, because it is the hole in the colour, and the app is
-/// only reusable once it has gone.
+/// The whole [`RESTART_DELAY`] remains timed from the winner lifting, not from
+/// the draw: the winner's circle stays on screen after every other finger has
+/// left, because it is the hole in the colour, and the app is only reusable
+/// once it has gone. A touch anywhere on the glass during it cancels the wait
+/// outright (see `cancel_flood`).
 pub const RESTART_DELAY: f64 = 1500.0;
 
 /// The two arcs a loading sweep is drawn as, at `progress`.
@@ -290,6 +347,37 @@ pub struct Player {
     /// It is drawn from the browser's CSPRNG by the front end, alongside the draw,
     /// so this file stays free of a source of randomness it cannot test.
     pub load_origin: f64,
+    /// This mark's own breathing phase, in radians.
+    ///
+    /// Every mark bobbing in unison reads as one mechanism breathing, not five
+    /// fingers waiting: the implementation this app's feel follows desyncs each
+    /// ring's bob by its pointer id, and so does this. Derived once, at the
+    /// pointer down, from the id -- deterministic, so the whole state stays a
+    /// pure function of the event history and testable.
+    pub pulse_phase: f64,
+    /// Where this finger is on its way out, if it is.
+    ///
+    /// `Departing::Lifted` when the finger itself left the glass: its mark
+    /// shrinks away over [`SHRINK_TIME_MS`] instead of vanishing in one frame.
+    /// `Departing::Swallowed` when someone else won: the flood covers it, and
+    /// it fades out under the colour instead. `None` while the finger is down
+    /// and visible.
+    pub departing: Option<Departing>,
+    /// The instant this mark began leaving, if it has.
+    ///
+    /// Anchored once, at the lift, and never recomputed per frame -- the same
+    /// rule as `chosen_at`: a timestamp re-read each frame restarts its
+    /// animation.
+    pub departed_at: Option<f64>,
+}
+
+/// Why a mark is leaving the screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Departing {
+    /// Its own finger lifted: shrink away.
+    Lifted,
+    /// Another player won the draw: fade under the flood.
+    Swallowed,
 }
 
 impl Player {
@@ -384,19 +472,83 @@ impl Player {
 
     /// The player's pulse multiplier at `timestamp`.
     ///
-    /// A sine over [`SCALING_PERIOD_MS`], anchored at `start_time` so every
-    /// player breathes in step.
+    /// A sine over [`SCALING_PERIOD_MS`], offset by this mark's own
+    /// [`Player::pulse_phase`] so fingers breathe out of step with each other.
     #[must_use]
     pub fn pulse_scale(&self, timestamp: f64, start_time: f64) -> f64 {
-        pulse_scale(timestamp, start_time)
+        pulse_scale(timestamp, start_time, self.pulse_phase)
+    }
+
+    /// This mark's remaining opacity while it is being swallowed, 1 to 0.
+    ///
+    /// Losers do not vanish at the draw: they fade under the winner's colour as
+    /// the flood covers them. The fade runs on the flood's own progress -- the
+    /// caller passes it, since the flood lives on `Chooser` -- so a slower or
+    /// faster wipe carries them at the same relative pace, and the mark is
+    /// fully gone by the time the colour settles. `None` (fully opaque) when
+    /// not swallowing.
+    #[must_use]
+    pub fn swallow_alpha(&self, flood_progress: f64) -> Option<f64> {
+        match self.departing {
+            Some(Departing::Swallowed) => Some((1.0 - flood_progress * 2.0).clamp(0.0, 1.0)),
+            _ => None,
+        }
+    }
+
+    /// This mark's shrink progress while its own finger is lifting, 0 to 1.
+    ///
+    /// 0 until the lift, 1 when [`SHRINK_TIME_MS`] has passed since it. The
+    /// caller eases and scales with this; here it is only the clock.
+    #[must_use]
+    pub fn lift_progress(&self, timestamp: f64) -> f64 {
+        match self.departing {
+            Some(Departing::Lifted) => {
+                let since = timestamp - self.departed_at.unwrap_or(timestamp);
+                (since / SHRINK_TIME_MS).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Whether this mark has finished leaving and can be dropped.
+    #[must_use]
+    pub fn is_gone(&self, timestamp: f64) -> bool {
+        self.lift_progress(timestamp) >= 1.0
     }
 }
 
-/// The pulse multiplier shared by every player at `timestamp`.
+/// The pulse multiplier for a mark breathing with `offset` radians of phase.
+///
+/// The offset is each mark's own -- derived from its pointer id at the
+/// pointer down -- so a table of fingers breathes organically rather than in
+/// unison. The anchor timestamp still matters for one reason only: it keeps
+/// the *relative* phases stable across a long session, because the phase is
+/// computed from elapsed time and not from the page's uptime.
 #[must_use]
-pub fn pulse_scale(timestamp: f64, start_time: f64) -> f64 {
+pub fn pulse_scale(timestamp: f64, start_time: f64, offset: f64) -> f64 {
     let phase = (timestamp - start_time).rem_euclid(SCALING_PERIOD_MS) / SCALING_PERIOD_MS;
-    1.0 + MAX_PULSE_SCALE * (phase * 2.0 * std::f64::consts::PI).sin()
+    1.0 + MAX_PULSE_SCALE * (phase * 2.0 * std::f64::consts::PI + offset).sin()
+}
+
+/// The easing a departing mark's shrink and the flood's recede run on.
+///
+/// The same smoothstep the reference eases its exits with: fast in the
+/// middle, still at both ends, so a shrink starts and lands without a jolt.
+#[must_use]
+pub fn smoothstep(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The inverse of [`smoothstep`]: the `t` whose smoothstep is `y`.
+///
+/// The cancel overlay is back-dated through this so a touch that cancels a
+/// flood mid-recede continues the curve from exactly where it is rather than
+/// jumping back to the start of it.
+#[must_use]
+pub fn inv_smoothstep(y: f64) -> f64 {
+    let y = y.clamp(0.0, 1.0);
+    0.5 - (((1.0 - 2.0 * y).asin()) / 3.0).sin()
 }
 
 /// The app's entire state.
@@ -409,6 +561,10 @@ pub struct Chooser {
     /// the same pointer id could win twice running, or never. Ordering by id
     /// fixes what each possible winner means, and the randomness is then just a
     /// fair index into it. It is also what keeps `Default` derivable.
+    ///
+    /// Since the eased exits, this also holds marks whose fingers have already
+    /// left the glass: they stay until their shrink has finished (`tick`
+    /// sweeps them), so a lift is a mark shrinking away, not a hole.
     players: BTreeMap<i32, Player>,
     chosen: Option<i32>,
     /// When the current draw window opened.
@@ -420,6 +576,22 @@ pub struct Chooser {
     /// Random per draw, for the same reason each finger's is: a draw is a fresh
     /// event and it should not look like the last one replayed.
     draw_origin: f64,
+    /// A touch on the flooded screen cancels the wait: the colour hands off to
+    /// this overlay -- its start instant (back-dated so it continues the flood's
+    /// own progress, never jumps), the winner's colour and position -- and the
+    /// app is reusable immediately. `None` when there is nothing to cancel.
+    cancelled: Option<(f64, String, f64, f64)>,
+    /// The screen the front end last reported, in CSS pixels.
+    ///
+    /// Only the cancel handoff reads it: to continue the flood from the size
+    /// it was at, that size has to be computed against the screen the flood
+    /// was drawn on. `WINNER_RADIUS` is fixed while the flood's opened radius
+    /// scales with the screen, so the handoff's *progress* is not
+    /// viewport-free, and guessing a screen here would place the overlay's
+    /// start at the wrong point of the curve -- visible as a jump exactly at
+    /// the touch. The renderer reports this on resize; a default that suits a
+    /// phone stands in before the first one arrives.
+    viewport: (f64, f64),
 }
 
 impl Chooser {
@@ -435,15 +607,29 @@ impl Chooser {
     }
 
     /// How many fingers are down.
+    ///
+    /// Marks whose finger has lifted are on their way out and are not players
+    /// in anything: they are drawn shrinking away, and the draw timer, the
+    /// player count and the two-player minimum all ignore them. The winner's
+    /// own departed mark is a deliberate exception in `tick`, not here -- a
+    /// chosen app is not counting fingers anyway.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.players.len()
+        self.players
+            .values()
+            .filter(|player| player.departing.is_none())
+            .count()
     }
 
     /// Whether the glass is untouched.
+    ///
+    /// Departing marks do not count: the glass is free for a new round even
+    /// while the last marks are still shrinking off it.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.players.is_empty()
+        self.players
+            .values()
+            .all(|player| player.departing.is_some())
     }
 
     /// The chosen player, if one has been chosen.
@@ -465,6 +651,18 @@ impl Chooser {
     #[must_use]
     pub fn draw_origin(&self) -> f64 {
         self.draw_origin
+    }
+
+    /// Tell the chooser the screen, in CSS pixels.
+    ///
+    /// The cancel handoff places its overlay against the screen the flood was
+    /// actually drawn on; a guessed screen would start the whoosh from the
+    /// wrong point of the curve. Called by the front end on startup and on
+    /// every resize.
+    pub fn set_viewport(&mut self, width: f64, height: f64) {
+        if width > 0.0 && height > 0.0 {
+            self.viewport = (width, height);
+        }
     }
 
     /// When the current draw window opened, if one is running.
@@ -501,7 +699,8 @@ impl Chooser {
     pub fn ready_at(&self) -> Option<f64> {
         let opened = self.draw_started_at?;
         // Only fingers that are *still down* and *newer than the last roster
-        // change* can hold the clock back.
+        // change* can hold the clock back. Departing marks are already out of
+        // the round and must not hold anything.
         //
         // Taking a plain maximum over every player's `joined_at` gets the lift case
         // wrong: three fingers down at t=0 with one lifting at t=100 leaves two
@@ -513,6 +712,7 @@ impl Chooser {
         let last_to_land = self
             .players
             .values()
+            .filter(|player| player.departing.is_none())
             .map(|player| player.joined_at)
             .filter(|landed| *landed >= opened)
             .fold(opened, f64::max);
@@ -544,8 +744,31 @@ impl Chooser {
     /// Ignored once someone has been chosen: the winner's screen is showing
     /// until that finger lifts and the app resets, and a new finger landing
     /// during it is not a player.
+    /// The pulse phase a pointer id breathes with.
+    ///
+    /// The reference desyncs its bobs by `(id * 2.3) mod 2π`; this is the same
+    /// spread applied to this app's measured amplitude and period. 2.3 radians
+    /// is irrational against 2π, so consecutive ids land well apart around the
+    /// cycle and no two of the first several fingers breathe together.
+    #[must_use]
+    pub fn pulse_phase_for(id: i32) -> f64 {
+        (f64::from(id) * 2.3).rem_euclid(2.0 * std::f64::consts::PI)
+    }
+
+    /// A finger went down at `(x, y)`.
+    ///
+    /// Once a winner has been chosen this touch is a **cancel**, not a player:
+    /// the flooded screen hands its colour to the cancel overlay (which whooshes
+    /// it away over [`CANCEL_MS`], continuing from exactly the size the flood
+    /// was at) and the app is reusable at once -- the touch that cancelled does
+    /// *not* join the next round, because a hand resting on the glass is not a
+    /// finger choosing to play. Only after the app has reset is a touch a
+    /// player again.
     pub fn pointer_down(&mut self, id: i32, x: f64, y: f64, now: f64, load_origin: f64) {
         if self.chosen.is_some() {
+            // The cancel hands the flood to its overlay, placed against the
+            // viewport the flood was drawn on -- see `cancel_flood`.
+            self.cancel_flood(now);
             return;
         }
         self.players.insert(
@@ -557,6 +780,9 @@ impl Chooser {
                 chosen_at: None,
                 joined_at: now,
                 load_origin,
+                pulse_phase: Self::pulse_phase_for(id),
+                departing: None,
+                departed_at: None,
             },
         );
         self.restart_draw(now);
@@ -577,6 +803,12 @@ impl Chooser {
     ///
     /// Both mean the same thing to a finger chooser, and the original treated
     /// them identically, so they are one function.
+    ///
+    /// The lift no longer removes the player outright: the mark is marked
+    /// [`Departing::Lifted`] and shrinks away over [`SHRINK_TIME_MS`], swept by
+    /// `tick` once it is gone. The draw-timer restart still keys on the finger
+    /// being off the glass, exactly as before -- a mark on its way out is not a
+    /// player in the next draw.
     pub fn pointer_up(&mut self, id: i32, now: f64) {
         if self.chosen == Some(id) {
             // The winner is leaving. Everyone else was already cleared at the
@@ -587,7 +819,17 @@ impl Chooser {
             self.chosen_lifted_at = Some(now);
             return;
         }
-        if self.players.remove(&id).is_none() {
+        // Only a finger still down counts as leaving; re-lifting an already
+        // departing mark (a second pointerup for the same id) changes nothing.
+        let was_down = match self.players.get_mut(&id) {
+            Some(player) if player.departing.is_none() => {
+                player.departing = Some(Departing::Lifted);
+                player.departed_at = Some(now);
+                true
+            }
+            _ => false,
+        };
+        if !was_down {
             return;
         }
         self.restart_draw(now);
@@ -595,25 +837,41 @@ impl Chooser {
 
     /// A draw window has elapsed: choose one of the players present, at random.
     ///
-    /// Returns the winner's pointer id. Every other player leaves at once --
-    /// their fingers are still down, but their circles are gone, because the
-    /// original cleared the map around the winner and so did this.
+    /// Returns the winner's pointer id. The losers are marked
+    /// [`Departing::Swallowed`] rather than removed: their fingers are still
+    /// down, but their marks fade out under the winner's colour as the flood
+    /// covers them, and `tick` sweeps the leftovers away once the flood has
+    /// settled.
     #[must_use]
     pub fn draw(&mut self, now: f64, winner: usize, draw_origin: f64) -> Option<i32> {
         // A draw needs two players and an unclaimed app, whatever the timer
-        // thought it was doing.
-        if self.players.len() < REQUIRED_PLAYER_COUNT || self.chosen.is_some() {
+        // thought it was doing. `len` counts fingers still down; marks whose
+        // fingers lifted mid-window are already leaving and cannot win.
+        if self.len() < REQUIRED_PLAYER_COUNT || self.chosen.is_some() {
             return None;
         }
         // `winner` is a caller-supplied index so that a test can pin the
         // randomness and assert on the result. It is reduced here, so the
-        // browser may pass `random_index()` raw.
-        let index = winner % self.players.len();
-        let id = *self.players.keys().nth(index)?;
+        // browser may pass `random_index()` raw. The index is taken against the
+        // fingers still down, in id order -- the same order `players()` draws
+        // them in -- because departed marks still sit in the map while they
+        // shrink and must never win or shift someone else's odds.
+        let candidates: Vec<i32> = self
+            .players
+            .values()
+            .filter(|player| player.departing.is_none())
+            .map(|player| player.id)
+            .collect();
+        let id = candidates[winner % candidates.len()];
         if let Some(player) = self.players.get_mut(&id) {
             player.chosen_at = Some(now);
         }
-        self.players.retain(|_, player| player.id == id);
+        for player in self.players.values_mut() {
+            if player.id != id {
+                player.departing = Some(Departing::Swallowed);
+                player.departed_at = Some(now);
+            }
+        }
         self.chosen = Some(id);
         self.draw_origin = draw_origin;
         // The window is over: this flag, not the winner, is what stops a
@@ -628,6 +886,18 @@ impl Chooser {
     /// becomes possible.
     #[must_use]
     pub fn tick(&mut self, now: f64) -> bool {
+        // Marks whose shrink has finished leave the picture; until then a lift
+        // is a mark easing away, not a hole appearing.
+        self.players
+            .retain(|_, player| !player.is_gone(now) || self.chosen == Some(player.id));
+
+        // A cancel overlay lives for `CANCEL_MS` and then it is spent.
+        if let Some((started, _, _, _)) = self.cancelled {
+            if now - started >= CANCEL_MS {
+                self.cancelled = None;
+            }
+        }
+
         let Some(lifted) = self.chosen_lifted_at else {
             return false;
         };
@@ -655,6 +925,28 @@ impl Chooser {
         Some(((timestamp - chosen_at) / CHOSEN_PLAYER_ANIMATION_TIME_MS).clamp(0.0, 1.0))
     }
 
+    /// How far the winner's mark has grown along with the flood, 0 to 1.
+    ///
+    /// The same reveal progress the hole closes on, handed to the renderer so
+    /// the winning ring scales up by [`WINNER_GROW`] as its colour arrives --
+    /// and dissolves with the recede on the way out, since the recede runs on
+    /// the same curve in reverse.
+    #[must_use]
+    pub fn winner_growth(&self, timestamp: f64) -> Option<f64> {
+        let growth = self.chosen_progress(timestamp)?;
+        // On the way out the mark shrinks with the recede, from grown back to
+        // rest, so the dissolve reads as one motion with the colour leaving.
+        let Some(lifted) = self.chosen_lifted_at else {
+            return Some(growth);
+        };
+        if timestamp < lifted {
+            return Some(growth);
+        }
+        let recede =
+            ((timestamp - lifted - RESTART_DELAY * HOLD_SHARE) / RECEDE_MS).clamp(0.0, 1.0);
+        Some(growth * (1.0 - smoothstep(recede)))
+    }
+
     /// Radius of the clear circle left around the winner, at `timestamp`.
     ///
     /// The winner's colour covers the screen **except** a circle centred on him,
@@ -668,20 +960,139 @@ impl Chooser {
     /// two builds drew, and it is not a wipe either. A big circle starts already
     /// covering most of the screen, and the hole closes.
     ///
-    /// The shrink is fast: about 23 CSS px per 8ms at 120fps, over roughly 50ms. It
-    /// is left at [`CHOSEN_PLAYER_ANIMATION_TIME_MS`] rather than fitted to those
-    /// samples, because the user asked for it to be watchable, and because a
-    /// duration read off four frames is not a measurement of a duration.
+    /// The reference eases this close-out (`1-(1-r)²`, fastest at the start), so
+    /// the colour starts arriving immediately instead of stalling while the hole
+    /// is still huge -- and this now does the same. The final radius is
+    /// [`WINNER_RADIUS`]: the hole the flood leaves is the same 104 CSS px black
+    /// circle the mark has always sat in.
     ///
-    /// The final radius is [`WINNER_RADIUS`]: the hole the flood leaves is the same
-    /// 104 CSS px black circle the mark has always sat in.
+    /// After the winner lifts, the flood recedes: [`HOLD_SHARE`] of
+    /// [`RESTART_DELAY`] holds, then the hole eases back out to cover the screen
+    /// again over [`RECEDE_MS`] -- the same smoothstep the reference runs its own
+    /// exit on -- and at the end of it the reset clears what is left.
     #[must_use]
     pub fn flood_hole(&self, timestamp: f64, width: f64, height: f64) -> Option<f64> {
         let progress = self.chosen_progress(timestamp)?;
         // It has to start by covering the screen, or there is nothing for the
         // flood to close in on. The far corner from the winner, plus a little.
         let opened = (width * width + height * height).sqrt() + MARK_RADIUS;
-        Some(opened + (WINNER_RADIUS - opened) * progress)
+        let reveal = 1.0 - (1.0 - progress) * (1.0 - progress);
+        let closed = opened + (WINNER_RADIUS - opened) * reveal;
+        // The recede only exists once the winner has lifted; before that the
+        // flood simply sits at its closed size.
+        let Some(lifted) = self.chosen_lifted_at else {
+            return Some(closed);
+        };
+        if timestamp < lifted {
+            return Some(closed);
+        }
+        let recede =
+            ((timestamp - lifted - RESTART_DELAY * HOLD_SHARE) / RECEDE_MS).clamp(0.0, 1.0);
+        Some(closed + (opened - closed) * smoothstep(recede))
+    }
+
+    /// A touch on the flooded screen cancels the wait.
+    ///
+    /// The colour hands off to an overlay that whooshes out over [`CANCEL_MS`],
+    /// and the app is reusable immediately -- this touch is not a player, it is
+    /// a dismissal. The overlay's start is back-dated through
+    /// [`inv_smoothstep`] so its hole continues from exactly the size the flood
+    /// A touch on the flooded screen cancels the wait.
+    ///
+    /// The colour hands off to an overlay that whooshes out over [`CANCEL_MS`],
+    /// and the app is reusable immediately. Fingers still on the glass are kept
+    /// as the players of the fresh round the overlay draws over -- a hand that
+    /// stayed down through the result is a hand starting the next one -- while
+    /// everything already leaving goes. The touch that cancelled itself is not
+    /// a player: it is a dismissal, and a finger that lands after it joins the
+    /// round like any other.
+    ///
+    /// The overlay's start is back-dated through [`inv_smoothstep`] so its hole
+    /// continues from exactly the size the flood was at the instant of the
+    /// touch: cancel mid-recede and the recede simply continues at the
+    /// overlay's own pace, never jumping. That continuity is exact only against
+    /// the viewport the flood was drawn on, which [`Self::set_viewport`]
+    /// keeps current.
+    ///
+    /// What survives: every finger still on the glass, winners and losers
+    /// alike -- they are the players of the fresh round the overlay draws
+    /// over, and the ones the flood had swallowed simply re-emerge as the
+    /// colour whooshes away from them. What goes: every mark whose finger has
+    /// already left (it was leaving anyway) and the winner's mark if its
+    /// finger has lifted -- the result it marks is spent.
+    pub fn cancel_flood(&mut self, now: f64) {
+        let Some(winner) = self.chosen() else {
+            return;
+        };
+        let (width, height) = self.viewport;
+        let hole = self.flood_hole(now, width, height).unwrap_or(WINNER_RADIUS);
+        let opened = (width * width + height * height).sqrt() + MARK_RADIUS;
+        // Where the flood is on its own eased curve, 0..1, so the overlay can
+        // resume it. Both radii scale with the screen, so this is exact for any
+        // viewport.
+        let on_curve = ((hole - WINNER_RADIUS) / (opened - WINNER_RADIUS)).clamp(0.0, 1.0);
+        self.cancelled = Some((
+            now - inv_smoothstep(on_curve) * CANCEL_MS,
+            winner.color_of(),
+            winner.x,
+            winner.y,
+        ));
+        // Every finger still on the glass survives, winner or not -- they are
+        // the players of the fresh round, and the ones the flood had swallowed
+        // re-emerge as the colour whooshes away from them. Every mark whose
+        // finger has already lifted leaves: it was going anyway, and the
+        // winner's departed mark must not outlive the result it marks. The
+        // winner lifts through `chosen_lifted_at` rather than `departing`, so
+        // a winner whose finger is still *down* during the flood survives --
+        // its finger is still on the glass -- while a lifted one goes.
+        let winner_gone = self.chosen_lifted_at.is_some();
+        let survivors: BTreeMap<i32, Player> = self
+            .players
+            .values()
+            .filter(|player| {
+                // A swallowed mark's finger is still on the glass, so it stays;
+                // only a mark whose finger actually lifted goes.
+                player.departing != Some(Departing::Lifted)
+                    && !(winner_gone && self.chosen == Some(player.id))
+            })
+            .map(|player| {
+                let mut kept = player.clone();
+                kept.chosen_at = None;
+                kept.departing = None;
+                kept.departed_at = None;
+                (player.id, kept)
+            })
+            .collect();
+        self.players = survivors;
+        self.chosen = None;
+        self.chosen_lifted_at = None;
+        self.draw_started_at = None;
+        self.restart_draw(now);
+    }
+
+    /// The cancelled flood, if one is whooshing out: `(start, colour, x, y)`.
+    ///
+    /// The renderer draws it as a full-screen colour with an opening hole --
+    /// the same geometry as the flood itself -- until `tick` spends it.
+    #[must_use]
+    pub fn cancelled_flood(&self) -> Option<(f64, &str, f64, f64)> {
+        self.cancelled
+            .as_ref()
+            .map(|(start, colour, x, y)| (*start, colour.as_str(), *x, *y))
+    }
+
+    /// The hole radius of a cancel overlay at `timestamp`, over a `width` ×
+    /// `height` screen.
+    ///
+    /// The overlay is the flood's own geometry run backwards: the hole eases
+    /// out from where the handoff caught it to beyond the corners, and the
+    /// colour is gone. Past `CANCEL_MS` it reports fully open.
+    #[must_use]
+    pub fn cancel_hole(&self, timestamp: f64, width: f64, height: f64) -> Option<f64> {
+        let (start, _, _, _) = self.cancelled_flood()?;
+        let opened = (width * width + height * height).sqrt() + MARK_RADIUS;
+        let progress = ((timestamp - start) / CANCEL_MS).clamp(0.0, 1.0);
+        Some(WINNER_RADIUS + (opened - WINNER_RADIUS) * smoothstep(progress))
     }
 
     /// Whether the draw timer should be armed for this state.
@@ -690,7 +1101,7 @@ impl Chooser {
     /// as a guard in two places, and collapsing them into one is what lets
     /// `pointer_down` refuse to open a window while a winner is on screen.
     fn can_draw(&self) -> bool {
-        self.players.len() >= REQUIRED_PLAYER_COUNT && self.chosen.is_none()
+        self.len() >= REQUIRED_PLAYER_COUNT && self.chosen.is_none()
     }
 
     /// Arm the draw window at `now`, or disarm it.
@@ -756,13 +1167,23 @@ mod tests {
     }
 
     #[test]
-    fn a_finger_up_takes_the_player_away() {
+    fn a_finger_up_takes_the_player_out_of_the_round_but_not_the_screen() {
         let mut chooser = drawing();
         chooser.pointer_up(1, 100.0);
 
         assert_eq!(chooser.len(), 1);
-        assert!(chooser.players().all(|player| player.id != 1));
+        // The mark is still in the picture -- shrinking away, not gone -- but
+        // it is no longer a player: not counted by `len`, not in any draw.
+        let lifted = chooser.players().find(|p| p.id == 1).expect("still drawn");
+        assert_eq!(lifted.departing, Some(Departing::Lifted));
+        assert_eq!(lifted.departed_at, Some(100.0));
         assert!(!chooser.is_chosen());
+        // And it leaves the picture once the shrink is done.
+        assert!(!chooser.tick(100.0 + SHRINK_TIME_MS), "no choice to reset");
+        assert!(
+            chooser.players().all(|p| p.id != 1),
+            "the sweep takes the finished mark away"
+        );
     }
 
     #[test]
@@ -772,7 +1193,11 @@ mod tests {
         chooser.pointer_up(2, 100.0);
 
         assert_eq!(chooser.len(), 1);
-        assert!(chooser.players().all(|player| player.id != 2));
+        assert_eq!(
+            chooser.players().find(|p| p.id == 2).map(|p| p.departing),
+            Some(Some(Departing::Lifted)),
+            "a cancelled touch is a lift: the mark shrinks away the same way"
+        );
     }
 
     /// An instant after which any draw window has closed, for the tests that need
@@ -836,9 +1261,15 @@ mod tests {
             "one finger left, so the window is gone"
         );
 
-        // Put the finger back and the window starts again from now.
+        // Put the finger back and the window starts again from now. The same
+        // pointer id rebinding to a fresh mark is the ordinary case: a tap,
+        // a re-touch, the same finger back on the glass.
         chooser.pointer_down(1, 100.0, 200.0, 200.0, 0.0);
         assert_eq!(chooser.draw_started_at(), Some(200.0));
+        assert!(
+            chooser.players().find(|p| p.id == 1).map(|p| p.departing) == Some(None),
+            "the new touch is a mark that is not leaving"
+        );
     }
 
     #[test]
@@ -898,11 +1329,17 @@ mod tests {
         assert_eq!(chooser.len(), 1, "the winner's circle stays put");
         assert_eq!(chooser.chosen().map(|p| p.id), Some(winner));
 
-        // The app is not reset yet, so a new finger is not a player. Halfway
-        // through the hold, expressed against the hold rather than as a literal,
-        // so it stays halfway whatever the durations are.
+        // A new finger during the hold is a cancel now, not a dropped touch:
+        // the result is spent at once and the winner's own lifted mark goes
+        // with it. (Supersedes "a new finger lands nowhere": nothing is eaten
+        // silently, the screen just leaves the result immediately.)
         chooser.pointer_down(9, 10.0, 10.0, lifted + RESTART_DELAY / 2.0, 0.0);
-        assert_eq!(chooser.len(), 1);
+        assert!(chooser.cancelled_flood().is_some(), "the touch cancelled");
+        assert!(chooser.chosen().is_none(), "the result is spent");
+        assert!(
+            chooser.players().all(|p| p.id != winner),
+            "the winner's own lifted mark went with the result"
+        );
         assert!(!chooser.is_drawing());
     }
 
@@ -1043,35 +1480,41 @@ mod tests {
     }
 
     #[test]
-    fn the_pulse_breathes_symmetrically_around_its_rest_size() {
+    fn the_pulse_breathes_symmetrically_and_out_of_step() {
         // 7000ms is not a multiple of the 1570.8ms period, so this only
         // passes if equal *elapsed* times give equal phases.
         const ELAPSED: f64 = 7_000.0;
         let start = 0.0;
+        let offset = 2.3;
         assert!(
-            (pulse_scale(start, start) - 1.0).abs() < 1e-12,
-            "starts at rest"
+            (pulse_scale(start, start, 0.0) - 1.0).abs() < 1e-12,
+            "an unshifted mark starts at rest"
         );
         assert!(
-            (pulse_scale(SCALING_PERIOD_MS / 4.0, start) - (1.0 + MAX_PULSE_SCALE)).abs() < 1e-12,
-            "a quarter period is full pulse"
+            (pulse_scale(SCALING_PERIOD_MS / 4.0, start, 0.0) - (1.0 + MAX_PULSE_SCALE)).abs()
+                < 1e-12,
+            "a quarter period is full pulse, for a mark with no offset"
         );
         assert!(
-            (pulse_scale(SCALING_PERIOD_MS / 2.0, start) - 1.0).abs() < 1e-12,
+            (pulse_scale(SCALING_PERIOD_MS / 2.0, start, 0.0) - 1.0).abs() < 1e-12,
             "half a period is back at rest"
         );
-        // The original's sine has no offset, so the swing is symmetric. Someone
-        // porting this app from the source expects it to only grow.
+        // The sine has no offset in its amplitude, so the swing is symmetric
+        // around the rest size whatever the phase. Someone porting this app
+        // from the source expects it to only grow.
         assert!(
-            (pulse_scale(SCALING_PERIOD_MS * 0.75, start) - (1.0 - MAX_PULSE_SCALE)).abs() < 1e-12,
+            (pulse_scale(SCALING_PERIOD_MS * 0.75, start, 0.0) - (1.0 - MAX_PULSE_SCALE)).abs()
+                < 1e-12,
             "three quarters of a period is the low point"
         );
         for step in 0..=100 {
-            let scale = pulse_scale(SCALING_PERIOD_MS * f64::from(step) / 100.0, start);
-            assert!(
-                ((1.0 - MAX_PULSE_SCALE)..=(1.0 + MAX_PULSE_SCALE)).contains(&scale),
-                "{scale} is within the pulse range"
-            );
+            for offset in [0.0, 1.1, 2.3, 4.7] {
+                let scale = pulse_scale(SCALING_PERIOD_MS * f64::from(step) / 100.0, start, offset);
+                assert!(
+                    ((1.0 - MAX_PULSE_SCALE)..=(1.0 + MAX_PULSE_SCALE)).contains(&scale),
+                    "{scale} is within the pulse range at offset {offset}"
+                );
+            }
         }
         // A long session must not drift: phase is measured from `start_time` --
         // the first frame -- and not from the page's uptime, so a page left open
@@ -1080,8 +1523,8 @@ mod tests {
         // six-figure timestamp into the phase.
         let late = 86_400_000.0 + SCALING_PERIOD_MS / 4.0;
         assert!(
-            (pulse_scale(late, late - SCALING_PERIOD_MS / 4.0)
-                - pulse_scale(SCALING_PERIOD_MS / 4.0, start))
+            (pulse_scale(late, late - SCALING_PERIOD_MS / 4.0, offset)
+                - pulse_scale(SCALING_PERIOD_MS / 4.0, start, offset))
             .abs()
                 < 1e-9,
             "the pulse does not drift with the clock"
@@ -1091,13 +1534,46 @@ mod tests {
         // only held while the period divided 7000 evenly, which was an accident of
         // the previous 1000ms period and not a property of anything.
         assert!(
-            (pulse_scale(10_000.0, 10_000.0 - ELAPSED) - pulse_scale(ELAPSED, 0.0)).abs() < 1e-12,
-            "every player breathes in step, whenever it arrived"
+            (pulse_scale(10_000.0, 10_000.0 - ELAPSED, offset) - pulse_scale(ELAPSED, 0.0, offset))
+                .abs()
+                < 1e-12,
+            "a mark breathes the same rhythm whenever it arrived"
         );
         assert!(
-            (pulse_scale(SCALING_PERIOD_MS, 0.0) - pulse_scale(0.0, 0.0)).abs() < 1e-12,
+            (pulse_scale(SCALING_PERIOD_MS, 0.0, offset) - pulse_scale(0.0, 0.0, offset)).abs()
+                < 1e-12,
             "one breath returns the mark to where it started"
         );
+
+        // The desync is the point of the offset: two marks at the same instant,
+        // breathing with different phases, are at different sizes. (They can
+        // cross, but never sit on top of each other for a whole breath.)
+        let differences: Vec<f64> = (0..=100)
+            .map(|step| {
+                let t = SCALING_PERIOD_MS * f64::from(step) / 100.0;
+                pulse_scale(t, start, 0.0) - pulse_scale(t, start, offset)
+            })
+            .collect();
+        assert!(
+            differences.iter().any(|d| d.abs() > 1e-3),
+            "marks with different phases breathe differently"
+        );
+        // The phase comes from the pointer id, deterministically, and the first
+        // several ids all land far enough apart that no two neighbours breathe
+        // together -- the reference's own spread, applied here.
+        for id in 1..=8 {
+            let phase = Chooser::pulse_phase_for(id);
+            assert!((0.0..(2.0 * std::f64::consts::PI)).contains(&phase));
+            assert_eq!(Chooser::pulse_phase_for(id), phase, "deterministic");
+            let neighbour = Chooser::pulse_phase_for(id + 1);
+            let apart = (phase - neighbour).abs();
+            let apart = apart.min(2.0 * std::f64::consts::PI - apart);
+            assert!(
+                apart > 0.4,
+                "ids {id} and {} breathe {apart} apart, too close to tell",
+                id + 1
+            );
+        }
     }
 
     #[test]
@@ -1133,6 +1609,328 @@ mod tests {
         }
         // Held once the window is over, rather than closing further.
         assert!((chooser.flood_hole(t * 2.0, w, h).expect("a hole") - at(1.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_flood_arrives_on_an_ease_not_a_linear_ramp() {
+        // The reference closes its spotlight hole on `1-(1-r)²`, which does most
+        // of its moving early: the colour is visibly arriving long before the
+        // linear ramp would have shown anything, on a screen whose far half the
+        // hole has barely left. Asserted as second-derivative shape, not
+        // against a fitted curve: the eased hole is always further along than
+        // the linear one at the same instant.
+        let chooser = won(0);
+        let (w, h): (f64, f64) = (1080.0, 2340.0);
+        let opened = (w * w + h * h).sqrt() + MARK_RADIUS;
+        let eased_at = |fraction: f64| -> f64 {
+            let t = CHOSEN_PLAYER_ANIMATION_TIME_MS * fraction;
+            chooser.flood_hole(t, w, h).expect("a hole")
+        };
+        let linear_at = |fraction: f64| -> f64 { opened + (WINNER_RADIUS - opened) * fraction };
+        for step in 1..20 {
+            let fraction = f64::from(step) / 20.0;
+            let eased = eased_at(fraction);
+            let linear = linear_at(fraction);
+            assert!(
+                eased < linear,
+                "at {fraction} of the wipe the eased hole is {eased}, \
+                 not yet down to the linear {linear}"
+            );
+        }
+        // Same endpoints as the linear ramp it replaced.
+        assert!((eased_at(1.0) - WINNER_RADIUS).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_winner_grows_with_the_flood_and_dissolves_with_the_recede() {
+        let mut chooser = drawing();
+        let winner_id = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        let at = |c: &Chooser, t: f64| c.winner_growth(t).expect("growth");
+
+        // Grows with the reveal, from no growth to the full quarter.
+        assert_eq!(at(&chooser, 0.0), 0.0);
+        let mid = at(&chooser, CHOSEN_PLAYER_ANIMATION_TIME_MS / 2.0);
+        assert!(
+            (0.0..1.0).contains(&mid),
+            "half-revealed is part-grown: {mid}"
+        );
+        assert_eq!(at(&chooser, CHOSEN_PLAYER_ANIMATION_TIME_MS), 1.0);
+
+        // Lift starts the clock: the growth holds through the hold, then
+        // dissolves to zero over the recede.
+        chooser.pointer_up(winner_id, CHOSEN_PLAYER_ANIMATION_TIME_MS);
+        let lift = CHOSEN_PLAYER_ANIMATION_TIME_MS;
+        let hold_end = lift + RESTART_DELAY * HOLD_SHARE;
+        assert_eq!(at(&chooser, hold_end - 1.0), 1.0, "held at full growth");
+        let recede_end = hold_end + RECEDE_MS;
+        let late = at(&chooser, (hold_end + recede_end) / 2.0);
+        assert!(
+            (0.0..1.0).contains(&late),
+            "halfway out the mark is part-dissolved: {late}"
+        );
+        assert_eq!(
+            at(&chooser, recede_end),
+            0.0,
+            "and lands back at rest, not past it"
+        );
+    }
+
+    #[test]
+    fn the_flood_recedes_after_the_hold_and_ends_at_the_reset() {
+        let mut chooser = drawing();
+        let winner = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        let (w, h): (f64, f64) = (1080.0, 2340.0);
+        let opened = (w * w + h * h).sqrt() + MARK_RADIUS;
+        chooser.set_viewport(w, h);
+
+        chooser.pointer_up(winner, CHOSEN_PLAYER_ANIMATION_TIME_MS);
+        let lift = CHOSEN_PLAYER_ANIMATION_TIME_MS;
+        let hold_end = lift + RESTART_DELAY * HOLD_SHARE;
+        let recede_end = hold_end + RECEDE_MS;
+
+        // Still fully closed at the end of the hold.
+        let closed = chooser
+            .flood_hole(hold_end - 1.0, w, h)
+            .expect("still flooded");
+        assert!(
+            (closed - WINNER_RADIUS).abs() < 1e-6,
+            "the hold holds: {closed}"
+        );
+        // The recede is monotone outward, eased, and completes before the reset.
+        let mut last = WINNER_RADIUS;
+        for step in 1..=20 {
+            let t = hold_end + RECEDE_MS * f64::from(step) / 20.0;
+            let hole = chooser.flood_hole(t, w, h).expect("receding");
+            assert!(hole >= last - 1e-9, "the recede never closes up at {t}");
+            assert!(hole < opened + 1e-9, "and never beyond the corners");
+            last = hole;
+        }
+        let done = chooser.flood_hole(recede_end, w, h).expect("fully receded");
+        assert!((done - opened).abs() < 1e-6, "recede ends at the corners");
+        // And the reset lands exactly at the end of the recede, so the clear
+        // is of an already-empty picture.
+        assert!(chooser.tick(recede_end), "the reset fires at recede's end");
+        assert!(chooser.is_empty());
+    }
+
+    #[test]
+    fn a_lift_shrinks_away_and_is_swept() {
+        let mut chooser = drawing();
+        chooser.pointer_up(1, 100.0);
+
+        // Halfway through the shrink it is still drawn (the renderer keys off
+        // `departing`/`departed_at`), and the shrink runs on the eased clock.
+        let half = chooser.players().find(|p| p.id == 1).expect("still shown");
+        let progress = half.lift_progress(100.0 + SHRINK_TIME_MS / 2.0);
+        assert!(
+            (progress - 0.5).abs() < 1e-9,
+            "halfway at half time: {progress}"
+        );
+        assert!((smoothstep(progress) - 0.5).abs() < 1e-9, "and eased there");
+        // Past the end, `tick` sweeps it.
+        assert!(
+            !chooser.tick(100.0 + SHRINK_TIME_MS + 1.0),
+            "no choice to reset"
+        );
+        assert!(chooser.players().all(|p| p.id != 1), "gone after the sweep");
+        assert_eq!(chooser.len(), 1, "the finger still down is untouched");
+    }
+
+    #[test]
+    fn a_departing_finger_is_not_a_player_and_cannot_win() {
+        // Two fingers down, one lifts mid-window: the draw must run on the
+        // finger still down -- which is fewer than the minimum, so no window at
+        // all -- and never from the mark that is already leaving.
+        let mut chooser = drawing();
+        chooser.pointer_up(1, 100.0);
+        assert!(!chooser.is_drawing(), "one player left: no window");
+        assert!(chooser.draw(after_window(), 0, 0.0).is_none());
+        // Three fingers, one leaves, two remain: the window runs and the
+        // departing mark is not among the candidates.
+        let mut chooser = Chooser::new();
+        chooser.pointer_down(1, 0.0, 0.0, 0.0, 0.0);
+        chooser.pointer_down(2, 10.0, 10.0, 0.0, 0.0);
+        chooser.pointer_down(3, 20.0, 20.0, 0.0, 0.0);
+        chooser.pointer_up(3, 100.0);
+        let winner = chooser.draw(after_window(), 2, 0.0).expect("two players");
+        assert!(
+            winner != 3,
+            "an index into the departing mark must wrap to a real player"
+        );
+        assert!(
+            chooser
+                .players()
+                .find(|p| p.id == winner)
+                .map(|p| p.departing)
+                == Some(None)
+        );
+    }
+
+    #[test]
+    fn the_losers_are_swallowed_by_the_flood_not_taken_away() {
+        let mut chooser = drawing();
+        let _ = chooser.draw(0.0, 0, 0.0).expect("a winner");
+
+        // Every loser is marked departing-swallowed with the draw as its anchor.
+        let losers: Vec<&Player> = chooser
+            .players()
+            .filter(|p| p.departing == Some(Departing::Swallowed))
+            .collect();
+        assert_eq!(losers.len(), 1, "one loser in a two-player draw");
+        assert_eq!(losers[0].departed_at, Some(0.0));
+
+        // Halfway through the flood it is half faded; gone by the end.
+        let alpha = losers[0].swallow_alpha(0.5).expect("swallowing");
+        assert!(
+            (alpha - 0.0).abs() < 1e-9,
+            "half-covered is half-gone: {alpha}"
+        );
+        assert_eq!(losers[0].swallow_alpha(1.0), Some(0.0));
+        // A player not swallowing reports no fade at all.
+        let winner = chooser.chosen().expect("the winner");
+        assert_eq!(winner.swallow_alpha(0.5), None);
+
+        // And the sweep clears them once the flood has settled.
+        assert!(!chooser.tick(CHOSEN_PLAYER_ANIMATION_TIME_MS + SHRINK_TIME_MS + 1.0));
+        assert_eq!(chooser.len(), 1, "only the winner remains");
+    }
+
+    #[test]
+    fn a_touch_on_the_flood_cancels_and_starts_a_fresh_round() {
+        let mut chooser = drawing();
+        let winner = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        let (w, h) = (1080.0, 2340.0);
+
+        // Cancel halfway through the hold: the overlay exists, back-dated so it
+        // starts from exactly where the flood was (fully closed, so on_curve 0).
+        chooser.pointer_up(winner, CHOSEN_PLAYER_ANIMATION_TIME_MS);
+        let hold_mid = CHOSEN_PLAYER_ANIMATION_TIME_MS + RESTART_DELAY / 2.0;
+        chooser.pointer_down(9, 400.0, 400.0, hold_mid, 0.5);
+
+        assert!(chooser.cancelled_flood().is_some(), "the overlay exists");
+        let (start, colour, x, y) = chooser.cancelled_flood().expect("overlay");
+        assert_eq!(
+            colour,
+            Player::color(winner),
+            "the overlay is the winner's colour"
+        );
+        assert!(
+            chooser.flood_hole(hold_mid, w, h).is_none(),
+            "the flood itself is spent"
+        );
+        let _ = (x, y);
+
+        // The overlay's hole starts where the flood was -- fully closed here --
+        // and eases outward, gone by CANCEL_MS.
+        let first = chooser.cancel_hole(start + 1.0, w, h).expect("hole");
+        assert!(
+            first < (w * w + h * h).sqrt(),
+            "starts at the flood, not already gone: {first}"
+        );
+        let late = chooser.cancel_hole(start + CANCEL_MS, w, h).expect("hole");
+        let opened = (w * w + h * h).sqrt() + MARK_RADIUS;
+        assert!((late - opened).abs() < 1e-6, "and reaches the corners");
+
+        // The app is reusable at once: the round is over.
+        assert!(!chooser.is_chosen());
+        assert!(
+            !chooser.tick(start + CANCEL_MS + 1.0),
+            "nothing left to reset"
+        );
+        assert!(chooser.cancelled_flood().is_none(), "the overlay is spent");
+    }
+
+    #[test]
+    fn a_cancel_mid_recede_continues_from_where_the_flood_was() {
+        // The whole point of the back-dating: cancelling while the flood is
+        // already receding must not jump back to the small spotlight and
+        // re-expand from there.
+        let mut chooser = drawing();
+        let winner = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        let (w, h): (f64, f64) = (1080.0, 2340.0);
+        let opened = (w * w + h * h).sqrt() + MARK_RADIUS;
+        chooser.set_viewport(w, h);
+
+        chooser.pointer_up(winner, CHOSEN_PLAYER_ANIMATION_TIME_MS);
+        let lift = CHOSEN_PLAYER_ANIMATION_TIME_MS;
+        let hold_end = lift + RESTART_DELAY * HOLD_SHARE;
+        let receding_at = hold_end + RECEDE_MS / 2.0;
+        let flood_hole_now = chooser.flood_hole(receding_at, w, h).expect("mid-recede");
+
+        chooser.pointer_down(9, 100.0, 100.0, receding_at, 0.5);
+        let (_start, _, _, _) = chooser.cancelled_flood().expect("overlay");
+        // The overlay, evaluated at the instant of the touch, sits exactly
+        // where the flood was: the back-dating put its start where the curve
+        // passes through that hole, so this equality is the whole mechanism.
+        let resumed = chooser
+            .cancel_hole(receding_at, w, h)
+            .expect("hole at the touch");
+        assert!(
+            (resumed - flood_hole_now).abs() < 1e-6,
+            "the overlay resumes at the flood's size ({resumed} against {flood_hole_now}): \
+             not at the closed spotlight, which would be a jump"
+        );
+        // And a quarter of a whoosh later it is well on its way out.
+        let leaving = chooser
+            .cancel_hole(receding_at + CANCEL_MS / 4.0, w, h)
+            .expect("hole a quarter out");
+        assert!(leaving > resumed, "whooshing out, not staying: {leaving}");
+        let _ = opened;
+    }
+
+    #[test]
+    fn a_cancel_keeps_the_fingers_still_on_the_glass() {
+        // The reference's reset_idle: a hand that stayed down through the
+        // result is a hand starting the next round, so its players survive --
+        // but the winner's own departed mark and every shrinking mark go.
+        let mut chooser = drawing();
+        // Index 0 names pointer 1, so 1 wins and 2 was swallowed -- with its
+        // finger still on the glass.
+        let winner = chooser.draw(0.0, 0, 0.0).expect("a winner");
+        assert_eq!(winner, 1);
+        chooser.set_viewport(1080.0, 2340.0);
+        chooser.pointer_up(winner, CHOSEN_PLAYER_ANIMATION_TIME_MS);
+        let hold_mid = CHOSEN_PLAYER_ANIMATION_TIME_MS + RESTART_DELAY / 2.0;
+        chooser.pointer_down(9, 400.0, 400.0, hold_mid, 0.5);
+
+        let kept: Vec<i32> = chooser.players().map(|p| p.id).collect();
+        assert!(
+            kept.contains(&2),
+            "the swallowed player's finger is still on the glass, so it is a              player of the fresh round and re-emerges: {kept:?}"
+        );
+        assert!(
+            !kept.contains(&winner),
+            "the winner's own lifted mark is spent with the result: {kept:?}"
+        );
+        assert!(
+            !kept.contains(&9),
+            "the cancelling touch is a dismissal, not a player"
+        );
+        // The survivors are clean players: not chosen, not departing, and the
+        // window they opened with the cancel counts from the cancel.
+        for id in kept {
+            let player = chooser.players().find(|p| p.id == id).expect("kept");
+            assert_eq!(player.departing, None);
+            assert_eq!(player.chosen_at, None);
+        }
+    }
+
+    #[test]
+    fn smoothstep_and_its_inverse_are_round_trips() {
+        // The cancel overlay back-dates its start with `inv_smoothstep` so it
+        // resumes exactly where the flood is; any error here shows as a jump.
+        assert_eq!(smoothstep(0.0), 0.0);
+        assert_eq!(smoothstep(1.0), 1.0);
+        assert_eq!(smoothstep(-1.0), 0.0);
+        assert_eq!(smoothstep(2.0), 1.0);
+        assert!((smoothstep(0.5) - 0.5).abs() < 1e-12);
+        for step in 0..=1000 {
+            let t = f64::from(step) / 1000.0;
+            let back = inv_smoothstep(smoothstep(t));
+            assert!((back - t).abs() < 1e-9, "t={t} came back as {back}");
+        }
+        assert!(inv_smoothstep(-0.5).abs() < 1e-12);
+        assert!((inv_smoothstep(1.5) - 1.0).abs() < 1e-12);
     }
 
     #[test]
@@ -1328,15 +2126,28 @@ mod tests {
         let winner = chooser.draw(0.0, 0, 0.0).expect("a winner");
         chooser.pointer_up(winner, 10.0);
 
+        // A landing finger during the hold is a *cancel* now, not a dropped
+        // player: the result hands off to the overlay and the round ends at
+        // once, which is a way to leave the screen, not a bug that eats
+        // touches. The cancelling touch itself is not a player -- it dismissed
+        // the result -- but the screen is immediately live again, so nothing is
+        // swallowed silently either.
         chooser.pointer_down(9, 100.0, 100.0, 500.0, 0.0);
         assert!(
-            chooser.chosen().is_some_and(|p| p.id == winner),
-            "the choice still stands until it expires"
+            chooser.cancelled_flood().is_some(),
+            "the touch cancelled the result instead of being eaten"
         );
         assert!(
-            !chooser.players().any(|p| p.id == 9),
-            "so the new finger is not a player -- which is the bug: it is dropped \
-             on the floor with no mark and no way to tell why"
+            chooser.chosen().is_none(),
+            "the choice is spent by the cancel"
+        );
+        assert!(
+            chooser.players().all(|p| p.id != 9),
+            "the cancelling touch is not a player"
+        );
+        assert!(
+            !chooser.is_drawing() && !chooser.is_chosen(),
+            "and the app is back in its ordinary, reusable state"
         );
     }
 

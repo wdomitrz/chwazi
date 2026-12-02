@@ -50,9 +50,12 @@ wheel by `hsl(pointerId * 223 + 263, 100%, 40%)`. The sizes are measured off
 screen recordings of the native app, not guessed, and the canvas is drawn at the
 screen's full pixel density so the edges are smooth; the timing is taken from
 kraphtuos/chwazi. A white arc sweeps each ring while a draw
-runs. Two or more players and 2500ms of stillness choose one at random; its colour
-expands from its circle to fill the screen, leaving the winner visible as a hole
-in the colour, and 1.5 seconds after the winner lifts the app is ready again.
+runs. Two or more players and 2500ms of stillness choose one at random; the
+losers fade out under the winner's colour as it floods the screen, the winner's
+own mark grows with its colour and is left visible as a hole in it, and after a
+hold the colour recedes — or a touch cancels it at once — leaving the app ready
+again 1.5 seconds after the winner lifts. Marks whose fingers lift shrink away
+rather than vanishing, and each mark breathes out of step with the others.
 
 `src/chooser.rs` is all of that, with no DOM and no clock, which is why it can be
 tested exhaustively. `src/ui.rs` is the thin browser layer around it. See

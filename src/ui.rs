@@ -87,6 +87,25 @@ fn run() -> Result<(), JsValue> {
         start_time: now(),
         scale: device_pixel_ratio(),
     }));
+    // The cancel handoff places its overlay against the screen the flood was
+    // drawn on, so the chooser is told the viewport now and on every resize.
+    {
+        let window = web_sys::window().expect("a window");
+        let width = window
+            .inner_width()
+            .ok()
+            .and_then(|v| dimension(&v))
+            .unwrap_or(1);
+        let height = window
+            .inner_height()
+            .ok()
+            .and_then(|v| dimension(&v))
+            .unwrap_or(1);
+        borrow(&app, |app| {
+            app.chooser
+                .set_viewport(f64::from(width), f64::from(height))
+        });
+    }
 
     // A window can move between displays -- a phone dragged to a monitor, a tab
     // dragged between a Retina and a non-Retina screen -- so the ratio is re-read
@@ -97,7 +116,19 @@ fn run() -> Result<(), JsValue> {
         move |_| {
             resize(&canvas);
             let scale = device_pixel_ratio();
-            borrow(&app, |app| app.scale = scale);
+            let width = web_sys::window()
+                .and_then(|w| w.inner_width().ok())
+                .and_then(|v| dimension(&v))
+                .unwrap_or(1);
+            let height = web_sys::window()
+                .and_then(|w| w.inner_height().ok())
+                .and_then(|v| dimension(&v))
+                .unwrap_or(1);
+            borrow(&app, |app| {
+                app.scale = scale;
+                app.chooser
+                    .set_viewport(f64::from(width), f64::from(height));
+            });
             Ok(())
         }
     })?;
@@ -109,11 +140,16 @@ fn run() -> Result<(), JsValue> {
         move |event| {
             let event: web_sys::PointerEvent = event.dyn_into()?;
             let (id, x, y) = at(&event);
-            let count = borrow(&app, |app| {
+            let (count, cancelled) = borrow(&app, |app| {
+                let cancelled = app.chooser.is_chosen();
                 app.chooser.pointer_down(id, x, y, now(), random_angle());
-                app.chooser.len()
+                (app.chooser.len(), cancelled)
             });
-            announce_players(count);
+            // A touch on a flooded screen cancelled the result rather than
+            // joining a round, so there is no new player to count out.
+            if !cancelled {
+                announce_players(count);
+            }
             Ok(())
         }
     })?;
@@ -219,6 +255,7 @@ fn render(
         let mut announced = None;
         // The reset is a side effect here: the frame after it simply finds an
         // empty chooser, and nothing about the drawing changes to announce.
+        // The same tick sweeps finished shrinks and spends the cancel overlay.
         let _ = app.chooser.tick(timestamp);
 
         let drawing_since = app.chooser.ready_at();
@@ -243,8 +280,8 @@ fn render(
     })
 }
 
-/// Draw the whole screen: the winner's fill if there is a winner, every player
-/// otherwise.
+/// Draw the whole screen: the cancelled flood if one is whooshing out, the
+/// winner's fill if there is a winner, every player otherwise.
 fn paint(
     app: &Chooser,
     canvas: &web_sys::HtmlCanvasElement,
@@ -263,9 +300,67 @@ fn paint(
     );
     context.clear_rect(0.0, 0.0, width, height);
 
-    let pulse = chooser::pulse_scale(timestamp, start_time);
+    // A cancelled flood is drawn on top of the fresh round: the colour whooshes
+    // out while the next round's marks are already live underneath it. It is
+    // the flood's own geometry -- a full-screen fill with an opening hole --
+    // so a handoff never reads as a different kind of thing.
+    if let Some(hole) = app.cancel_hole(timestamp, width, height) {
+        let Some((_, colour, x, y)) = app.cancelled_flood() else {
+            return;
+        };
+        if hole > 1.0 {
+            match web_sys::Path2d::new() {
+                Ok(path) => {
+                    path.rect(0.0, 0.0, width, height);
+                    if path.arc(x, y, hole, 0.0, TWO_PI).is_ok() {
+                        context.set_fill_style_str(colour);
+                        context.fill_with_path_2d_and_winding(
+                            &path,
+                            web_sys::CanvasWindingRule::Evenodd,
+                        );
+                    }
+                }
+                Err(error) => show_failure(&describe(&error)),
+            }
+        }
+    }
+
+    let pulse = chooser::pulse_scale(timestamp, start_time, 0.0);
 
     if let Some(winner) = app.chosen() {
+        // The winner's mark grows by WINNER_GROW along with its colour, and
+        // dissolves with the recede on the way out -- one motion with the
+        // flood leaving.
+        let growth = app.winner_growth(timestamp).unwrap_or(0.0);
+        let winner_scale = pulse * (1.0 + chooser::WINNER_GROW * growth);
+        // The losers are drawn *under* the flood, fading out as it covers
+        // them -- that is the swallow, and it is why they are still in the
+        // map at all. Without this pass the fade would exist for nobody.
+        let reveal = app.chosen_progress(timestamp).unwrap_or(0.0);
+        for player in app.players() {
+            if player.id == winner.id {
+                continue;
+            }
+            let Some(alpha) = player.swallow_alpha(reveal) else {
+                continue;
+            };
+            if alpha <= 0.01 {
+                continue;
+            }
+            let own_pulse = chooser::pulse_scale(timestamp, start_time, player.pulse_phase);
+            draw_player(
+                context,
+                Mark {
+                    player,
+                    pulse: own_pulse,
+                    loading: None,
+                    draw: None,
+                    app_is_chosen: false,
+                    app_draw_origin: app.draw_origin(),
+                    alpha,
+                },
+            );
+        }
         if let Some(hole) = app.flood_hole(timestamp, width, height) {
             // A circle around the winner, filled with his colour everywhere OUTSIDE
             // it, and its radius coming in -- not a growing disc, which would start
@@ -284,14 +379,26 @@ fn paint(
                 Err(error) => show_failure(&describe(&error)),
             }
         }
-        // The winner alone, at full pulse, and never a loading arc: the draw is
-        // over, and an arc sweeping its ring would read as a second, still-running
-        // draw.
-        draw_player(context, winner, pulse, None, None, true, app.draw_origin());
+        // The winner alone above the flood, growing with it, and never a
+        // loading arc: the draw is over, and an arc sweeping its ring would
+        // read as a second, still-running draw.
+        draw_player(
+            context,
+            Mark {
+                player: winner,
+                pulse: winner_scale,
+                loading: None,
+                draw: None,
+                app_is_chosen: true,
+                app_draw_origin: app.draw_origin(),
+                alpha: 1.0,
+            },
+        );
         return;
     }
 
     let progress = app.draw_progress(timestamp);
+
     for player in app.players() {
         // The first loading, as a raw fraction. The easing is applied once, in
         // `draw_player`, and only to the disc -- applying a smoothstep twice is not
@@ -301,16 +408,60 @@ fn paint(
         //
         // The arc is not eased at all. Measured, the sweep is linear.
         let loading = player.registration(timestamp);
+        // A mark on its way out draws at its own fading scale; a mark still
+        // down draws whole. The pulse each mark breathes with is its own --
+        // desynced by pointer id -- so no single `pulse` is passed down.
+        let lift = player.lift_progress(timestamp);
+        let shrink = 1.0 - chooser::smoothstep(lift);
+        let alpha = player.swallow_alpha(app.chosen_progress(timestamp).unwrap_or(0.0));
+        if shrink <= 0.01 || alpha == Some(0.0) {
+            continue;
+        }
+        let own_pulse = chooser::pulse_scale(timestamp, start_time, player.pulse_phase);
         draw_player(
             context,
-            player,
-            pulse,
-            loading,
-            progress,
-            false,
-            app.draw_origin(),
+            Mark {
+                player,
+                pulse: own_pulse * shrink,
+                loading,
+                draw: progress,
+                app_is_chosen: false,
+                app_draw_origin: app.draw_origin(),
+                alpha: alpha.unwrap_or(1.0),
+            },
         );
     }
+}
+
+/// Everything one mark needs from the frame that draws it.
+///
+/// A struct rather than eight positional arguments, because eight positional
+/// arguments stop being legible at exactly the call sites where the differences
+/// between marks matter.
+struct Mark<'a> {
+    player: &'a Player,
+    /// This mark's own pulse -- its own phase -- times any shrink it is mid-way
+    /// through. Every mark on screen gets a different number.
+    pulse: f64,
+    /// The finger's own registration, 0 to 1, or `None` once it has arrived.
+    /// `draw` is the draw window's progress, 0 to 1, or `None` when no draw is
+    /// running. They are two separate numbers on purpose: the ring and the draw
+    /// window load at different times, from different origins.
+    loading: Option<f64>,
+    draw: Option<f64>,
+    /// Whether this player has been chosen. It is what makes the winner's ring
+    /// keep the colour the draw covered it in, since `draw` is `None` both
+    /// before a draw opens and after one ends and cannot tell those two apart
+    /// on its own.
+    app_is_chosen: bool,
+    /// Where the draw's own sweep starts, random per draw. A per-player value
+    /// would be wrong here: the window is one event, so every mark filling in
+    /// from its own start at the same moment would look like four unrelated
+    /// progress bars rather than one draw counting down.
+    app_draw_origin: f64,
+    /// Overall opacity, 1 to 0: 1 for every mark still down, falling as the
+    /// flood covers a loser being swallowed. Applied once, to the whole mark.
+    alpha: f64,
 }
 
 /// One player: a coloured disc, a black gap and a pale ring, and the ring's two
@@ -320,29 +471,22 @@ fn paint(
 /// enforces it. The disc and the ring are both the player's colour, so drawn
 /// edge to edge they merge into a single flat blob; and dropping the gap and the
 /// ring leaves a disc with no structure around it. The gap is what separates them.
-fn draw_player(
-    context: &web_sys::CanvasRenderingContext2d,
-    player: &Player,
-    pulse: f64,
-    // `loading` is the finger's own registration, 0 to 1, or `None` once it has
-    // arrived. `draw` is the draw window's progress, 0 to 1, or `None` when no draw
-    // is running. They are two separate numbers on purpose: the ring and the draw
-    // window load at different times, from different origins.
-    loading: Option<f64>,
-    draw: Option<f64>,
-    // Whether this player has been chosen. It is what makes the winner's ring keep
-    // the colour the draw covered it in, since `draw` is `None` both before a draw
-    // opens and after one ends and cannot tell those two apart on its own.
-    app_is_chosen: bool,
-    // Where the draw's own sweep starts, random per draw. A per-player parameter
-    // would be wrong here: the window is one event, so every mark filling in from
-    // its own start at the same moment would look like four unrelated progress bars
-    // rather than one draw counting down.
-    app_draw_origin: f64,
-) {
+fn draw_player(context: &web_sys::CanvasRenderingContext2d, mark: Mark) {
+    let Mark {
+        player,
+        pulse,
+        loading,
+        draw,
+        app_is_chosen,
+        app_draw_origin,
+        alpha,
+    } = mark;
     let colour = player.color_of();
-    // The whole mark breathes in the pulse.
+    // The whole mark breathes in the pulse and fades as one: the disc and the
+    // ring are one mark, so a swallow dims both together rather than one after
+    // the other.
     let scale = pulse;
+    context.set_global_alpha(alpha);
     // Each mark picks its own point on the ring to start from, drawn from the CSPRNG
     // when the finger landed, so a table landing together does not fill in lockstep
     // from the same place. The sweep closes from both sides of it, finishing
@@ -411,6 +555,7 @@ fn draw_player(
         for (from, to) in chooser::sweep_arcs(load_origin, t) {
             draw_ring(from, to, &loaded);
         }
+        context.set_global_alpha(1.0);
         return;
     }
 
@@ -424,6 +569,7 @@ fn draw_player(
         for (from, to) in chooser::sweep_arcs(draw_origin, t) {
             draw_ring(from, to, &colour);
         }
+        context.set_global_alpha(1.0);
         return;
     }
 
@@ -436,10 +582,14 @@ fn draw_player(
     // filled up with their colour and stays that way.
     if app_is_chosen {
         draw_ring(0.0, TWO_PI, &colour);
+        context.set_global_alpha(1.0);
         return;
     }
 
     draw_ring(0.0, TWO_PI, &ring);
+    // Give the alpha back: the context is shared by every mark on the screen,
+    // and the next one is whole unless it says otherwise.
+    context.set_global_alpha(1.0);
 }
 
 /// A uniformly random point on the ring, in radians.
