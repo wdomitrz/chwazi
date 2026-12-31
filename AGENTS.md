@@ -128,7 +128,11 @@ and colour of the marks are still this app's own.
   lift) instead of vanishing between frames. A departing mark is still in the
   map until its shrink finishes — `len`, the draw candidates, the draw clock
   and the two-player minimum all ignore it, so it can never win and never hold
-  a window open. `tick` sweeps finished marks.
+  a window open. `tick` sweeps finished marks. The mark also **dims and fades**
+  on its way out: `LIFT_DIM` (0.7) the moment its finger leaves, then its
+  opacity follows its shrink down to zero (`Player::lift_alpha`), so a leaving
+  mark steps back from the ones still on the glass and is gone rather than
+  just deflated.
 - **The losers are swallowed** rather than removed at the draw: they fade out
   and shrink under the winner's colour along the flood's own progress (gone by
   the halfway point of the wipe, at two thirds of their size — `SWALLOW_AT_HALF`)
@@ -144,8 +148,12 @@ and colour of the marks are still this app's own.
   taken back out, so the flood is the reveal and the mark is not rescaled.
 - **The flood recedes after the hold.** `RESTART_DELAY` is 800ms of hold plus
   700ms of recede (`HOLD_SHARE` divides them); the hole re-opens on the same
-  smoothstep, the winner dissolves along with it, and the reset clears an
-  already-empty picture at the end of the recede.
+  smoothstep, the winner dissolves along with it (`winner_dissolve`, the
+  reference's `ws = 1 - flood_exit()`), and the reset clears an already-empty
+  picture at the end of the recede.
+- **The cancelled flood is drawn over the fresh round** (last, after the
+  marks), so the colour sits on top of the round already starting underneath
+  it. The winner breathes on its own pointer-id phase, not a zero offset.
 - **A touch cancels the result.** A `pointerdown` while a winner is showing
   hands the flood to an overlay (`CANCEL_MS`, the reference's back-dating
   through `inv_smoothstep`, so a cancel mid-recede continues from the exact
@@ -284,13 +292,13 @@ cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
 cargo test --locked
 ```
 
-- `src/chooser.rs` has 54 unit tests over the pointer state machine: add, move,
+- `src/chooser.rs` has 56 unit tests over the pointer state machine: add, move,
   lift, cancel, the two-player minimum, every draw-timer restart rule, winner
   selection and its anchoring, the `RESTART_DELAY` reset and its boundary, the pulse, the
   winner-radius geometry, the loser's swallow fade and shrink, the arrival-order
   draw stacking and the colour formula. `tests/shell.rs` asserts the
   file mentions no DOM crate at all.
-- `tests/shell.rs` (30 tests) asserts the invariants of the committed shell: the
+- `tests/shell.rs` (31 tests) asserts the invariants of the committed shell: the
   page loads the generated bindings rather than a hand-written wasm ABI, exactly
   one `<script>`, no absolute URLs, the original's viewport and
   `touch-action: none` survive, exactly one `__VERSION__`, no `skipWaiting`,

@@ -297,33 +297,6 @@ fn paint(
     );
     context.clear_rect(0.0, 0.0, width, height);
 
-    // A cancelled flood is drawn on top of the fresh round: the colour whooshes
-    // out while the next round's marks are already live underneath it. It is
-    // the flood's own geometry -- a full-screen fill with an opening hole --
-    // so a handoff never reads as a different kind of thing.
-    if let Some(hole) = app.cancel_hole(timestamp, width, height) {
-        let Some((_, colour, x, y)) = app.cancelled_flood() else {
-            return;
-        };
-        if hole > 1.0 {
-            match web_sys::Path2d::new() {
-                Ok(path) => {
-                    path.rect(0.0, 0.0, width, height);
-                    if path.arc(x, y, hole, 0.0, TWO_PI).is_ok() {
-                        context.set_fill_style_str(colour);
-                        context.fill_with_path_2d_and_winding(
-                            &path,
-                            web_sys::CanvasWindingRule::Evenodd,
-                        );
-                    }
-                }
-                Err(error) => show_failure(&describe(&error)),
-            }
-        }
-    }
-
-    let pulse = chooser::pulse_scale(timestamp, start_time, 0.0);
-
     if let Some(winner) = app.chosen() {
         // The losers are drawn *under* the flood, fading out as it covers
         // them -- that is the swallow, and it is why they are still in the
@@ -376,20 +349,26 @@ fn paint(
         }
         // The winner alone above the flood, at its own pulse and never a
         // loading arc: the draw is over, and an arc sweeping its ring would
-        // read as a second, still-running draw. The mark holds the size the
-        // user chose for it; the flood is the reveal, not a scale change.
-        draw_player(
-            context,
-            Mark {
-                player: winner,
-                pulse,
-                loading: None,
-                draw: None,
-                app_is_chosen: true,
-                alpha: 1.0,
-                wedge: 0.0,
-            },
-        );
+        // read as a second, still-running draw. The mark keeps its size while
+        // the flood arrives, then dissolves with the recede -- one motion with
+        // the colour leaving.
+        let winner_pulse = chooser::pulse_scale(timestamp, start_time, winner.pulse_phase);
+        let dissolve = app.winner_dissolve(timestamp);
+        if dissolve > 0.01 {
+            draw_player(
+                context,
+                Mark {
+                    player: winner,
+                    pulse: winner_pulse * dissolve,
+                    loading: None,
+                    draw: None,
+                    app_is_chosen: true,
+                    alpha: 1.0,
+                    wedge: 0.0,
+                },
+            );
+        }
+        draw_cancelled_flood(app, context, timestamp, width, height);
         return;
     }
 
@@ -422,10 +401,46 @@ fn paint(
                 loading,
                 draw: progress,
                 app_is_chosen: false,
-                alpha: alpha.unwrap_or(1.0),
+                alpha: player.lift_alpha(timestamp).or(alpha).unwrap_or(1.0),
                 wedge: chooser::wedge_angle(timestamp, start_time, player.id),
             },
         );
+    }
+    draw_cancelled_flood(app, context, timestamp, width, height);
+}
+
+/// A cancelled result's flood, whooshing away over the fresh round.
+///
+/// Drawn last, after the marks, so the colour sits on top of the round that
+/// has already started underneath it -- the reference draws its cancel after
+/// every finger for the same reason. Full-opacity fill receding purely by the
+/// growing hole, so a touch that hands the flood off mid-exit is continuous in
+/// size and never pops brighter or darker.
+fn draw_cancelled_flood(
+    app: &Chooser,
+    context: &web_sys::CanvasRenderingContext2d,
+    timestamp: f64,
+    width: f64,
+    height: f64,
+) {
+    let Some(hole) = app.cancel_hole(timestamp, width, height) else {
+        return;
+    };
+    let Some((_, colour, x, y)) = app.cancelled_flood() else {
+        return;
+    };
+    if hole <= 1.0 {
+        return;
+    }
+    match web_sys::Path2d::new() {
+        Ok(path) => {
+            path.rect(0.0, 0.0, width, height);
+            if path.arc(x, y, hole, 0.0, TWO_PI).is_ok() {
+                context.set_fill_style_str(colour);
+                context.fill_with_path_2d_and_winding(&path, web_sys::CanvasWindingRule::Evenodd);
+            }
+        }
+        Err(error) => show_failure(&describe(&error)),
     }
 }
 

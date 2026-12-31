@@ -196,6 +196,15 @@ pub const SCALING_PERIOD_MS: f64 = 1570.8;
 /// during a busy lift never accumulate into visible stutter.
 pub const SHRINK_TIME_MS: f64 = 380.0;
 
+/// How much of its opacity a mark keeps the moment its finger lifts.
+///
+/// The reference fades a departing ring to 70% before it shrinks out
+/// (`alpha * 0.7`), so the mark that is leaving reads as one step back from
+/// the ones still on the glass; its shrink then carries the rest of the way,
+/// fading with it. The dim is a constant on the way out, not a curve of its
+/// own -- the shrink is what makes the exit move.
+pub const LIFT_DIM: f64 = 0.7;
+
 /// How far the losing marks are gone when the flood has covered half the
 /// screen.
 ///
@@ -457,6 +466,23 @@ impl Player {
     #[must_use]
     pub fn is_gone(&self, timestamp: f64) -> bool {
         self.lift_progress(timestamp) >= 1.0
+    }
+
+    /// This mark's opacity while it is leaving, 1 down to 0.
+    ///
+    /// A lifted finger's mark dims to [`LIFT_DIM`] the moment it leaves and then
+    /// fades on the same curve it shrinks with, so it is gone (transparent and
+    /// zero-sized) at the same instant. `None` for a mark still down -- its
+    /// opacity is the swallow's business, not this one's.
+    #[must_use]
+    pub fn lift_alpha(&self, timestamp: f64) -> Option<f64> {
+        match self.departing {
+            Some(Departing::Lifted) => {
+                let fade = 1.0 - smoothstep(self.lift_progress(timestamp));
+                Some(LIFT_DIM * fade)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -926,6 +952,25 @@ impl Chooser {
         let recede =
             ((timestamp - lifted - RESTART_DELAY * HOLD_SHARE) / RECEDE_MS).clamp(0.0, 1.0);
         Some(closed + (opened - closed) * smoothstep(recede))
+    }
+
+    /// How much of the winner's mark is left as the flood recedes, 1 down to 0.
+    ///
+    /// One until the hold ends, then easing to zero over [`RECEDE_MS`] on the
+    /// same smoothstep the hole opens on -- so the mark and the colour leave in
+    /// one motion and nothing is left on the glass when the reset fires. The
+    /// reference's `ws = 1 - flood_exit()`.
+    #[must_use]
+    pub fn winner_dissolve(&self, timestamp: f64) -> f64 {
+        let Some(lifted) = self.chosen_lifted_at else {
+            return 1.0;
+        };
+        if timestamp < lifted {
+            return 1.0;
+        }
+        let recede =
+            ((timestamp - lifted - RESTART_DELAY * HOLD_SHARE) / RECEDE_MS).clamp(0.0, 1.0);
+        1.0 - smoothstep(recede)
     }
 
     /// A touch on the flooded screen cancels the wait.
@@ -1572,6 +1617,83 @@ mod tests {
         }
         // Same endpoints as the linear ramp it replaced.
         assert!((eased_at(1.0) - WINNER_RADIUS).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_winner_dissolves_with_the_recede() {
+        // The reference shrinks the winner's mark out on the same curve the
+        // flood recedes on (`ws = 1 - flood_exit()`), so the mark and the
+        // colour leave in one motion -- nothing is left on the glass at reset.
+        let mut chooser = drawing();
+        let winner = chooser.draw(0.0, 0).expect("a winner");
+        let lift = CHOSEN_PLAYER_ANIMATION_TIME_MS;
+        let hold_end = lift + RESTART_DELAY * HOLD_SHARE;
+        let recede_end = hold_end + RECEDE_MS;
+
+        assert!(
+            (chooser.winner_dissolve(0.0) - 1.0).abs() < 1e-12,
+            "whole while the flood is arriving and holding"
+        );
+        chooser.pointer_up(winner, lift);
+        assert!(
+            (chooser.winner_dissolve(hold_end - 1.0) - 1.0).abs() < 1e-12,
+            "and whole through the hold"
+        );
+        let half = chooser.winner_dissolve(hold_end + RECEDE_MS / 2.0);
+        assert!(
+            (0.0..1.0).contains(&half),
+            "part-dissolved halfway out: {half}"
+        );
+        assert!(
+            (chooser.winner_dissolve(recede_end) - 0.0).abs() < 1e-12,
+            "gone when the recede ends"
+        );
+        // Monotone, never bouncing back.
+        let mut last = chooser.winner_dissolve(hold_end);
+        for step in 1..=20 {
+            let t = hold_end + RECEDE_MS * f64::from(step) / 20.0;
+            let d = chooser.winner_dissolve(t);
+            assert!(
+                d <= last + 1e-9,
+                "never grows back at {t}: {d} after {last}"
+            );
+            last = d;
+        }
+        // A chooser with no choice at all reports whole.
+        assert!((Chooser::new().winner_dissolve(0.0) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_lifted_mark_dims_and_then_fades_with_its_shrink() {
+        // The reference dims a departing ring to 70% the moment its finger
+        // leaves (`alpha * 0.7`) and fades it with the shrink, so the mark
+        // reads as stepping back before it goes rather than just deflating.
+        let mut chooser = drawing();
+        let away = chooser.players().find(|p| p.id == 1).expect("player 1");
+        assert_eq!(away.lift_alpha(0.0), None, "a finger down does not fade");
+
+        chooser.pointer_up(1, 100.0);
+        let lifted = chooser.players().find(|p| p.id == 1).expect("still drawn");
+        assert!(
+            (lifted.lift_alpha(100.0).expect("leaving") - LIFT_DIM).abs() < 1e-12,
+            "dimmed to LIFT_DIM the moment it leaves"
+        );
+        let half = lifted
+            .lift_alpha(100.0 + SHRINK_TIME_MS / 2.0)
+            .expect("leaving");
+        assert!((0.0..LIFT_DIM).contains(&half), "fading out: {half}");
+        assert!(
+            lifted.lift_alpha(100.0 + SHRINK_TIME_MS).expect("leaving") < 1e-9,
+            "gone by the end of the shrink"
+        );
+        // The swallowed losers use their own fade and report none here.
+        let mut chooser = drawing();
+        let _ = chooser.draw(0.0, 0).expect("a winner");
+        let loser = chooser
+            .players()
+            .find(|p| p.departing == Some(Departing::Swallowed))
+            .expect("a loser");
+        assert_eq!(loser.lift_alpha(0.0), None, "a swallow fades, not a lift");
     }
 
     #[test]
