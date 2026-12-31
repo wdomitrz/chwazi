@@ -974,6 +974,76 @@ fn marks_stack_by_arrival_and_a_swallowed_loser_shrinks() {
         "the order is by when the finger landed, not its pointer id"
     );
 }
+
+#[test]
+fn the_exit_details_follow_the_reference() {
+    // The small things a looked-at exit does that a merely-eased one misses:
+    //   * a lifted mark dims and fades on its way out, not just shrinks;
+    //   * the winner dissolves with the recede it rides on;
+    //   * the winner breathes on its own phase, like every other mark;
+    //   * a cancelled flood is drawn over the fresh round, not under it.
+    let ui = std::fs::read_to_string(root().join("src/ui.rs")).expect("src/ui.rs");
+    let code = strip_rust_comments(&ui);
+    let chooser = std::fs::read_to_string(root().join("src/chooser.rs")).expect("chooser.rs");
+    let chooser_code = strip_rust_comments(&chooser);
+
+    // A lifted mark's opacity comes from the chooser, and a departing mark is
+    // faded by it.
+    assert!(
+        chooser_code.contains("pub const LIFT_DIM:"),
+        "the lift's dim is a named constant"
+    );
+    assert!(
+        chooser_code.contains("pub fn lift_alpha("),
+        "and the mark's own fade is the chooser's answer"
+    );
+    assert!(
+        code.contains("player.lift_alpha(timestamp)"),
+        "the renderer must ask for the lifted mark's fade"
+    );
+
+    // The winner is drawn with its own phase and shrinks with the recede.
+    assert!(
+        code.contains(
+            "let winner_pulse = chooser::pulse_scale(timestamp, start_time, winner.pulse_phase);"
+        ),
+        "the winner breathes on its own phase, not the zero offset"
+    );
+    assert!(
+        code.contains("let dissolve = app.winner_dissolve(timestamp);"),
+        "and dissolves with the recede"
+    );
+    assert!(
+        chooser_code.contains("pub fn winner_dissolve("),
+        "from the chooser's own answer"
+    );
+
+    // The cancelled flood is drawn after the marks, never before them.
+    let draw = code
+        .find("fn draw_cancelled_flood")
+        .expect("the cancel overlay has its own draw");
+    assert!(draw > 0, "the helper exists");
+    let cancel_calls: Vec<usize> = code
+        .match_indices("draw_cancelled_flood(app, context, timestamp, width, height);")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        cancel_calls.len(),
+        2,
+        "both paint paths draw the cancel last"
+    );
+    for call in cancel_calls {
+        assert!(
+            code[..call].contains("for player in app.players_in_draw_order()"),
+            "the cancel overlay must come after the marks loop"
+        );
+    }
+    // And nothing still paints it before the marks.
+    assert!(
+        !code.contains("if let Some(hole) = app.cancel_hole(timestamp, width, height)"),
+        "no separate early cancel draw may remain"
+    );
+}
 #[test]
 fn the_start_screen_is_bare() {
     let page = shell();
