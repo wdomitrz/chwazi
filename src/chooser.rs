@@ -421,6 +421,23 @@ impl Player {
         }
     }
 
+    /// How far a swallowed mark has shrunk, 1 down to [`SWALLOW_AT_HALF`].
+    ///
+    /// A loser does not only fade: it shrinks as the flood covers it, so the
+    /// colour closes over marks that are already pulling back from it. It
+    /// reaches [`SWALLOW_AT_HALF`] at the halfway point of the wipe -- the same
+    /// instant [`Player::swallow_alpha`] reaches zero -- and is `None` while
+    /// the mark is not being swallowed.
+    #[must_use]
+    pub fn swallow_scale(&self, flood_progress: f64) -> Option<f64> {
+        match self.departing {
+            Some(Departing::Swallowed) => {
+                Some(1.0 - (1.0 - SWALLOW_AT_HALF) * (flood_progress * 2.0).clamp(0.0, 1.0))
+            }
+            _ => None,
+        }
+    }
+
     /// This mark's shrink progress while its own finger is lifting, 0 to 1.
     ///
     /// 0 until the lift, 1 when [`SHRINK_TIME_MS`] has passed since it. The
@@ -539,6 +556,23 @@ impl Chooser {
     /// The players currently present, in pointer-id order.
     pub fn players(&self) -> impl Iterator<Item = &Player> {
         self.players.values()
+    }
+
+    /// The players in drawing order: oldest finger first, so the newest mark
+    /// is painted on top of any it overlaps.
+    ///
+    /// Stacking is a different question from `players()`'s pointer-id order: a
+    /// pointer id says nothing about when a finger landed (ids arrive in
+    /// whatever order the browser hands out, and a re-used id can be older than
+    /// the one beside it), so stacking by id would shuffle the layers while
+    /// fingers are still landing. The arrival timestamp is the order the marks
+    /// appeared on the glass; the id only breaks a tie between fingers that
+    /// landed in the same instant.
+    #[must_use]
+    pub fn players_in_draw_order(&self) -> Vec<&Player> {
+        let mut ordered: Vec<&Player> = self.players.values().collect();
+        ordered.sort_by(|a, b| a.joined_at.total_cmp(&b.joined_at).then(a.id.cmp(&b.id)));
+        ordered
     }
 
     /// How many fingers are down.
@@ -1602,6 +1636,32 @@ mod tests {
     }
 
     #[test]
+    fn players_draw_oldest_first_so_the_newest_mark_is_on_top() {
+        // Stacking is by when a finger landed, not by its pointer id: ids
+        // arrive in whatever order the browser hands them out, and two fingers
+        // landing a moment apart can have ids in either order. The newest mark
+        // must be the one on top, so an older id that landed later still wins
+        // the layer.
+        let mut chooser = Chooser::new();
+        chooser.pointer_down(7, 0.0, 0.0, 0.0, 0.0);
+        chooser.pointer_down(2, 10.0, 10.0, 100.0, 0.0);
+        chooser.pointer_down(5, 20.0, 20.0, 200.0, 0.0);
+        let order: Vec<i32> = chooser
+            .players_in_draw_order()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(
+            order,
+            vec![7, 2, 5],
+            "oldest first, newest on top, regardless of pointer id"
+        );
+        // The id order `players()` reports is untouched by stacking.
+        let by_id: Vec<i32> = chooser.players().map(|p| p.id).collect();
+        assert_eq!(by_id, vec![2, 5, 7], "players() stays in pointer-id order");
+    }
+
+    #[test]
     fn a_departing_finger_is_not_a_player_and_cannot_win() {
         // Two fingers down, one lifts mid-window: the draw must run on the
         // finger still down -- which is fewer than the minimum, so no window at
@@ -1651,9 +1711,19 @@ mod tests {
             "half-covered is half-gone: {alpha}"
         );
         assert_eq!(losers[0].swallow_alpha(1.0), Some(0.0));
+        // It also pulls back from the flood: down to SWALLOW_AT_HALF at the
+        // halfway point where the fade ends, and no further.
+        let scale = losers[0].swallow_scale(0.5).expect("swallowing");
+        assert!(
+            (scale - SWALLOW_AT_HALF).abs() < 1e-9,
+            "half-covered is two thirds its size: {scale}"
+        );
+        assert_eq!(losers[0].swallow_scale(1.0), Some(SWALLOW_AT_HALF));
+        assert_eq!(losers[0].swallow_scale(0.0), Some(1.0));
         // A player not swallowing reports no fade at all.
         let winner = chooser.chosen().expect("the winner");
         assert_eq!(winner.swallow_alpha(0.5), None);
+        assert_eq!(winner.swallow_scale(0.5), None);
 
         // And the sweep clears them once the flood has settled.
         assert!(!chooser.tick(CHOSEN_PLAYER_ANIMATION_TIME_MS + SHRINK_TIME_MS + 1.0));
