@@ -329,11 +329,14 @@ fn paint(
         // them -- that is the swallow, and it is why they are still in the
         // map at all. Without this pass the fade would exist for nobody.
         let reveal = app.chosen_progress(timestamp).unwrap_or(0.0);
-        for player in app.players() {
+        for player in app.players_in_draw_order() {
             if player.id == winner.id {
                 continue;
             }
             let Some(alpha) = player.swallow_alpha(reveal) else {
+                continue;
+            };
+            let Some(swallow) = player.swallow_scale(reveal) else {
                 continue;
             };
             if alpha <= 0.01 {
@@ -344,7 +347,7 @@ fn paint(
                 context,
                 Mark {
                     player,
-                    pulse: own_pulse,
+                    pulse: own_pulse * swallow,
                     loading: None,
                     draw: None,
                     app_is_chosen: false,
@@ -392,7 +395,7 @@ fn paint(
 
     let progress = app.draw_progress(timestamp);
 
-    for player in app.players() {
+    for player in app.players_in_draw_order() {
         // The first loading, as a raw fraction. The easing is applied once, in
         // `draw_player`, and only to the disc -- applying a smoothstep twice is not
         // a cosmetic slip: at a third of the way through the load the fraction is

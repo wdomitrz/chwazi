@@ -39,7 +39,7 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
 ```
 
-76 tests, no browser: 47 over the pointer state machine in `src/chooser.rs` and 29
+84 tests, no browser: 54 over the pointer state machine in `src/chooser.rs` and 30
 over the committed shell in `tests/shell.rs`.
 
 ## How it works
@@ -52,12 +52,12 @@ screen's full pixel density so the edges are smooth; the timing is taken from
 kraphtuos/chwazi. Each ring arrives as a light track and a spinning wedge of
 the player's colour eats it as the draw runs; the winner's ring keeps the
 wedge's colour. Two or more players and 2500ms of stillness choose one at
-random; the
-losers fade out under the winner's colour as it floods the screen, the winner's
-own mark grows with its colour and is left visible as a hole in it, and after a
-hold the colour recedes — or a touch cancels it at once — leaving the app ready
-again 1.5 seconds after the winner lifts. Marks whose fingers lift shrink away
-rather than vanishing, and each mark breathes out of step with the others.
+random; the losers fade out and shrink away under the winner's colour as it
+floods the screen, the winner's own mark is left visible as a hole in it, and
+after a hold the colour recedes — or a touch cancels it at once — leaving the
+app ready again 1.5 seconds after the winner lifts. Marks whose fingers lift
+shrink away rather than vanishing, marks are stacked oldest-first so the newest
+finger is on top, and each mark breathes out of step with the others.
 
 `src/chooser.rs` is all of that, with no DOM and no clock, which is why it can be
 tested exhaustively. `src/ui.rs` is the thin browser layer around it. See

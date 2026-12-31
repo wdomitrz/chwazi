@@ -914,6 +914,66 @@ fn the_two_loadings_are_different_gestures() {
         "both cap styles are real"
     );
 }
+
+#[test]
+fn marks_stack_by_arrival_and_a_swallowed_loser_shrinks() {
+    // Two drawing behaviours from the reference, on this app's own geometry:
+    //   * marks are painted oldest-first so the newest ring sits on top, which
+    //     the pointer-id map order cannot promise (ids are not arrival order);
+    //   * a loser shrinks as the flood swallows it, on the flood's own progress
+    //     -- `SWALLOW_AT_HALF` is the size it has reached by the halfway point,
+    //     where its opacity is already zero.
+    let ui = std::fs::read_to_string(root().join("src/ui.rs")).expect("src/ui.rs");
+    let code = strip_rust_comments(&ui);
+    let flat: String = code.split_whitespace().collect();
+
+    // Both draw loops (the winner/losers pass and the ordinary gather pass)
+    // iterate the draw order, never the raw pointer-id map order.
+    assert_eq!(
+        flat.matches("forplayerinapp.players_in_draw_order(){")
+            .count(),
+        2,
+        "both draw passes must iterate in arrival order, newest last"
+    );
+    assert!(
+        !flat.contains("forplayerinapp.players(){"),
+        "no draw pass may iterate the pointer-id map order"
+    );
+
+    // The loser's mark is scaled by `swallow_scale` before it is drawn.
+    assert!(
+        code.contains("let Some(swallow) = player.swallow_scale(reveal)"),
+        "the loser's shrink is the player's own swallow progress"
+    );
+    assert!(
+        flat.contains("pulse:own_pulse*swallow,"),
+        "and that shrink multiplies the mark's size, as far as the renderer goes"
+    );
+
+    // The constant is real and used, not decorative.
+    let chooser = std::fs::read_to_string(root().join("src/chooser.rs")).expect("chooser.rs");
+    let chooser_code = strip_rust_comments(&chooser);
+    assert!(
+        chooser_code.contains("pub const SWALLOW_AT_HALF: f64 = 2.0 / 3.0;"),
+        "SWALLOW_AT_HALF must be declared"
+    );
+    assert!(
+        chooser_code.contains("SWALLOW_AT_HALF"),
+        "and must be read by the code it describes"
+    );
+    assert!(
+        chooser_code.contains("pub fn swallow_scale("),
+        "the loser's size comes from the chooser, not the renderer"
+    );
+    assert!(
+        chooser_code.contains("pub fn players_in_draw_order("),
+        "and so does the drawing order"
+    );
+    assert!(
+        chooser_code.contains("a.joined_at.total_cmp(&b.joined_at)"),
+        "the order is by when the finger landed, not its pointer id"
+    );
+}
 #[test]
 fn the_start_screen_is_bare() {
     let page = shell();

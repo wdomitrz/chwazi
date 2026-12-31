@@ -130,9 +130,14 @@ and colour of the marks are still this app's own.
   and the two-player minimum all ignore it, so it can never win and never hold
   a window open. `tick` sweeps finished marks.
 - **The losers are swallowed** rather than removed at the draw: they fade out
-  under the winner's colour along the flood's own progress (gone by the
-  halfway point of the wipe) and their fingers — still on the glass — re-emerge
-  as the colour later leaves.
+  and shrink under the winner's colour along the flood's own progress (gone by
+  the halfway point of the wipe, at two thirds of their size — `SWALLOW_AT_HALF`)
+  and their fingers — still on the glass — re-emerge as the colour later leaves.
+- **Marks stack by arrival.** The draw order is oldest finger first, newest on
+  top (`players_in_draw_order`, sorted by `joined_at` then id), because a
+  pointer id is not an arrival order — ids arrive in whatever order the browser
+  hands them out — so stacking by the map's id order would shuffle overlapping
+  rings mid-round.
 - **The reveal eases.** The hole closes on `1-(1-r)²` (kraphtuos's shape —
   most of the colour arrives early instead of stalling while the hole is
   huge). The winner's mark keeps its own size: the user asked for that growth
@@ -279,12 +284,13 @@ cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
 cargo test --locked
 ```
 
-- `src/chooser.rs` has 57 unit tests over the pointer state machine: add, move,
+- `src/chooser.rs` has 54 unit tests over the pointer state machine: add, move,
   lift, cancel, the two-player minimum, every draw-timer restart rule, winner
   selection and its anchoring, the `RESTART_DELAY` reset and its boundary, the pulse, the
-  winner-radius geometry and the colour formula. `tests/shell.rs` asserts the
+  winner-radius geometry, the loser's swallow fade and shrink, the arrival-order
+  draw stacking and the colour formula. `tests/shell.rs` asserts the
   file mentions no DOM crate at all.
-- `tests/shell.rs` (29 tests) asserts the invariants of the committed shell: the
+- `tests/shell.rs` (30 tests) asserts the invariants of the committed shell: the
   page loads the generated bindings rather than a hand-written wasm ABI, exactly
   one `<script>`, no absolute URLs, the original's viewport and
   `touch-action: none` survive, exactly one `__VERSION__`, no `skipWaiting`,
